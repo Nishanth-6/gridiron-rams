@@ -1,0 +1,77 @@
+#!/bin/bash
+#PBS -A UIC-HPC
+#PBS -l select=1:system=polaris:ngpus=4
+#PBS -l walltime=03:00:00
+#PBS -l filesystems=eagle
+#PBS -q preemptable
+#PBS -N glm_dataset
+#PBS -o /eagle/UIC-HPC/nbrem/gridiron-rams/Synthetic_dataset/glm_dataset_preemptable.out
+#PBS -e /eagle/UIC-HPC/nbrem/gridiron-rams/Synthetic_dataset/glm_dataset_preemptable.err
+set -x
+
+cd /eagle/UIC-HPC/nbrem/gridiron-rams/Synthetic_dataset
+
+echo "Job started on $(hostname)"
+echo "Time: $(date)"
+
+############################################
+# Load Polaris GPU module
+############################################
+export HF_TOKEN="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"
+export TERM=xterm-256color
+export PATH=/eagle/UIC-HPC/nbrem/tmux/local/bin:$PATH
+
+
+module use /soft/modulefiles
+module load conda
+module load cudatoolkit-standalone
+
+############################################
+# Activate nightly vLLM environment
+############################################
+conda activate /eagle/UIC-HPC/nbrem/envs/nightly-vllm-env
+
+echo "Python being used:"
+which python
+
+############################################
+# Start vLLM server in background
+############################################
+echo "Starting vLLM server..."
+bash Vllm/serve_glm47_tp4.sh > vllm_server_preemptable.log 2>&1 &
+SERVER_PID=$!
+
+echo "Server PID: $SERVER_PID"
+
+############################################
+# Wait for port 8000 to open (max ~5 min)
+############################################
+echo "Waiting for server to be ready..."
+for i in {1..1000}; do
+    nc -z localhost 8000 && break
+    echo "Waiting for server to start... ($((i*5))s elapsed)"
+    sleep 5
+done
+
+if ! nc -z localhost 8000; then
+    echo "Server failed to start."
+    kill $SERVER_PID
+    exit 1
+fi
+
+echo "Server is up!"
+
+conda activate /eagle/UIC-HPC/nbrem/envs/vllm-env
+
+############################################
+# Run dataset generation
+############################################
+python createJSONdataset.py synthetic_dataset_preemptable.csv dataset_stream_full.jsonl
+
+############################################
+# Cleanup
+############################################
+echo "Stopping server..."
+kill $SERVER_PID
+
+echo "Job finished at $(date)"
