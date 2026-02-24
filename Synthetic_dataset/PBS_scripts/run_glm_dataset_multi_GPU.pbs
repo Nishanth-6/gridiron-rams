@@ -1,0 +1,118 @@
+#!/bin/bash
+#PBS -A UIC-HPC
+#PBS -q by-node
+#PBS -l select=1:ncpus=64:ngpus=8
+#PBS -l walltime=24:00:00
+#PBS -l filesystems=eagle
+#PBS -N glm_dual_tp4
+#PBS -o /eagle/UIC-HPC/nbrem/gridiron-rams/Synthetic_dataset/glm_dual_tp4.out
+#PBS -e /eagle/UIC-HPC/nbrem/gridiron-rams/Synthetic_dataset/glm_dual_tp4.err
+#PBS -S /bin/bash
+
+set -xeuo pipefail
+
+cd /eagle/UIC-HPC/nbrem/gridiron-rams/Synthetic_dataset
+
+OUTPUT_FILE="/eagle/UIC-HPC/nbrem/gridiron-rams/Synthetic_dataset/dataset_stream.jsonl"
+
+echo "====================================="
+echo "Job started on $(hostname)"
+echo "Time: $(date)"
+echo "====================================="
+
+########################################
+# SYSTEM MONITOR (runs in background)
+########################################
+monitor_system() {
+    while true; do
+        CPU=$(top -bn1 | awk '/Cpu\(s\)/ {print 100 - $8}')
+        MEM=$(free | awk '/Mem:/ {printf "%.1f", $3/$2 * 100.0}')
+        GPU_UTIL=$(nvidia-smi --query-gpu=utilization.gpu --format=csv,noheader,nounits | awk '{sum+=$1} END {printf "%.0f", sum/NR}')
+        GPU_MEM=$(nvidia-smi --query-gpu=memory.used,memory.total --format=csv,noheader,nounits | awk -F, '{used+=$1; total+=$2} END {printf "%d/%dMB", used, total}')
+
+        if [ -f "$OUTPUT_FILE" ]; then
+            LINES=$(wc -l < "$OUTPUT_FILE")
+        else
+            LINES=0
+        fi
+
+        printf "%s | CPU: %.1f%% | MEM: %s%% | GPU: %s%% | VRAM: %s | Lines: %s\n" \
+            "$(date +%H:%M:%S)" "$CPU" "$MEM" "$GPU_UTIL" "$GPU_MEM" "$LINES"
+
+        sleep 1
+    done
+}
+
+
+
+########################################
+# Start both servers
+########################################
+./Vllm/serve_glm47_tp4.sh > vllm_server.log 2>&1 &
+SERVER_WRAPPER_PID=$!
+
+########################################
+# Wait for both ports
+########################################
+echo "Waiting for servers..."
+
+READY1=0
+READY2=0
+
+for i in $(seq 1 1000); do
+
+    if [ "$READY1" -eq 0 ]; then
+        if curl -s http://localhost:8000/v1/models >/dev/null 2>&1; then
+            READY1=1
+            echo "Server 8000 ready"
+        fi
+    fi
+
+    if [ "$READY2" -eq 0 ]; then
+        if curl -s http://localhost:8001/v1/models >/dev/null 2>&1; then
+            READY2=1
+            echo "Server 8001 ready"
+        fi
+    fi
+
+    if [ "$READY1" -eq 1 ] && [ "$READY2" -eq 1 ]; then
+        break
+    fi
+
+    sleep 5
+done
+
+if [ "$READY1" -ne 1 ] || [ "$READY2" -ne 1 ]; then
+    echo "ERROR: One or both servers failed."
+    kill $SERVER_WRAPPER_PID || true
+    kill $MONITOR_PID || true
+    exit 1
+fi
+
+echo "Both servers are up!"
+
+########################################
+# Activate client env
+########################################
+module use /soft/modulefiles
+module load conda
+conda activate /eagle/UIC-HPC/nbrem/envs/vllm-env
+
+monitor_system &
+MONITOR_PID=$!
+
+########################################
+# Run dataset generation
+########################################
+python -u createJSONdataset_multiGPU.py synthetic_dataset.csv dataset_stream_new.jsonl
+
+########################################
+# Cleanup
+########################################
+echo "Stopping servers and monitor..."
+kill $SERVER_WRAPPER_PID || true
+kill $MONITOR_PID || true
+
+echo "====================================="
+echo "Job finished at $(date)"
+echo "====================================="
