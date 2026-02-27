@@ -18,50 +18,119 @@ BASE_REPO = "/eagle/UIC-HPC/nbrem"
 
 EntityID = Union[str, List[str]]
 
+def strict_int(v):
+    if isinstance(v, float) and not v.is_integer():
+        raise ValueError(f"Must be int, got float {v}")
+    if isinstance(v, float):
+        return int(v)
+    return v
+
+def strict_int_list(v):
+    if isinstance(v, list):
+        return [strict_int(x) for x in v]
+    return v
+
 class LightTurnOnData(BaseModel):
-    brightness: Optional[int] = Field(None, ge=0, le=255)
-    brightness_pct: Optional[int] = Field(None, ge=0, le=100)
-    brightness_step: Optional[int] = Field(None, ge=-255, le=255)
-    brightness_step_pct: Optional[int] = Field(None, ge=-100, le=100)
-    hs_color: Optional[List[float]] = Field(None, min_length=2, max_length=2)
-    xy_color: Optional[List[float]] = Field(None, min_length=2, max_length=2)
-    rgb_color: Optional[List[int]] = Field(None, min_length=3, max_length=3)
-    rgbw_color: Optional[List[int]] = Field(None, min_length=4, max_length=4)
-    rgbww_color: Optional[List[int]] = Field(None, min_length=5, max_length=5)
-    color_temp_kelvin: Optional[int] = None
-    color_name: Optional[str] = None
-    profile: Optional[str] = None
-    white: Optional[bool] = None
-    flash: Optional[Literal["short", "long"]] = None
-    effect: Optional[str] = None
-    transition: Optional[int] = Field(None, ge=0)
+    brightness:          Optional[int]        = Field(None, ge=0,    le=255)
+    brightness_pct:      Optional[int]        = Field(None, ge=0,    le=100)
+    brightness_step:     Optional[int]        = Field(None, ge=-255, le=255)
+    brightness_step_pct: Optional[int]        = Field(None, ge=-100, le=100)
+    hs_color:            Optional[List[float]] = Field(None, min_length=2, max_length=2)
+    xy_color:            Optional[List[float]] = Field(None, min_length=2, max_length=2)
+    rgb_color:           Optional[List[int]]   = Field(None, min_length=3, max_length=3)
+    rgbw_color:          Optional[List[int]]   = Field(None, min_length=4, max_length=4)
+    rgbww_color:         Optional[List[int]]   = Field(None, min_length=5, max_length=5)
+    color_temp_kelvin:   Optional[int]        = None
+    color_name:          Optional[str]        = None
+    profile:             Optional[str]        = None
+    white:               Optional[bool]       = None
+    flash:               Optional[Literal["short", "long"]] = None
+    effect:              Optional[str]        = None
+    transition:          Optional[int]        = Field(None, ge=0)
+
+    @field_validator(
+        "brightness", "brightness_pct", "brightness_step",
+        "brightness_step_pct", "color_temp_kelvin", "transition",
+        mode="before"
+    )
+    def reject_floats(cls, v):
+        return strict_int(v) if v is not None else v
+
+    @field_validator("rgb_color", "rgbw_color", "rgbww_color", mode="before")
+    def reject_float_in_int_lists(cls, v):
+        return strict_int_list(v) if v is not None else v
+
+    @field_validator("hs_color", "xy_color", mode="before")
+    def validate_float_lists(cls, v):
+        if v is not None:
+            if not all(isinstance(x, (int, float)) for x in v):
+                raise ValueError("hs_color/xy_color must contain numbers")
+        return v
+
+    @field_validator("color_name", "profile", "effect", mode="before")
+    def reject_empty_strings(cls, v):
+        if isinstance(v, str) and v.strip() == "":
+            raise ValueError("String fields must not be empty")
+        return v
+
+    @field_validator("white", mode="before")
+    def validate_white(cls, v):
+        if v is not None and not isinstance(v, bool):
+            raise ValueError(f"white must be bool, got {type(v).__name__}")
+        return v
+
 
 class LightTurnOffData(BaseModel):
-    flash: Optional[Literal["short", "long"]] = None
+    flash:      Optional[Literal["short", "long"]] = None
     transition: Optional[int] = Field(None, ge=0)
 
+    @field_validator("transition", mode="before")
+    def reject_floats(cls, v):
+        return strict_int(v) if v is not None else v
+
+    @field_validator("flash", mode="before")
+    def validate_flash(cls, v):
+        if v is not None and v not in ("short", "long"):
+            raise ValueError(f"flash must be 'short' or 'long', got '{v}'")
+        return v
+
 class SwitchData(BaseModel):
-    pass
+    model_config = {"extra": "forbid"}  # rejects any fields at all
+
 
 class Target(BaseModel):
     entity_id: EntityID
 
-    @field_validator("entity_id")
+    @field_validator("entity_id", mode="before")
     def validate_entity(cls, v):
+        allowed = ("light.", "switch.")
         if isinstance(v, str):
-            if not (v.startswith("light.") or v.startswith("switch.")):
-                raise ValueError("entity_id must start with 'light.' or 'switch.'")
+            if not v.startswith(allowed):
+                raise ValueError(f"entity_id must start with 'light.' or 'switch.', got '{v}'")
         elif isinstance(v, list):
+            if len(v) == 0:
+                raise ValueError("entity_id list must not be empty")
             for e in v:
-                if not (e.startswith("light.") or e.startswith("switch.")):
-                    raise ValueError("All entity_ids must start with 'light.' or 'switch.'")
+                if not e.startswith(allowed):
+                    raise ValueError(f"All entity_ids must start with 'light.' or 'switch.', got '{e}'")
+        else:
+            raise ValueError(f"entity_id must be str or list, got {type(v).__name__}")
         return v
+
 
 class ActionItem(BaseModel):
     action: str
     target: Target
     data: dict
 
+    @field_validator("action", mode="before")
+    def validate_action_format(cls, v):
+        parts = v.split(".")
+        if len(parts) != 2 or not parts[0] or not parts[1]:
+            raise ValueError(f"action must be 'domain.service', got '{v}'")
+        return v
+
+    @model_validator(mode="after")          # ← called automatically after init
     def validate_nested(self):
         domain, service = self.action.split(".")
         if domain == "light":
@@ -70,20 +139,18 @@ class ActionItem(BaseModel):
             elif service == "turn_off":
                 LightTurnOffData(**self.data)
             else:
-                raise ValueError(f"Unknown light service {service}")
+                raise ValueError(f"Unknown light service '{service}'")
         elif domain == "switch":
             if service not in ["on", "off"]:
-                raise ValueError(f"Unknown switch service {service}")
+                raise ValueError(f"Unknown switch service '{service}'")
             SwitchData(**self.data)
         else:
-            raise ValueError(f"Unknown domain {domain}")
+            raise ValueError(f"Unknown domain '{domain}'")
+        return self
+
 
 class ActionsModel(BaseModel):
     actions: List[ActionItem]
-
-    def validate_all(self):
-        for a in self.actions:
-            a.validate_nested()
 
 # ------------------------------------------------------------------
 # Model configuration
