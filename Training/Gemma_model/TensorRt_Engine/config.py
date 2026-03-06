@@ -1,0 +1,32 @@
+"""
+config.py — Central configuration for the Gemma TRT pipeline
+─────────────────────────────────────────────────────────────
+Edit these values to change model paths, sequence lengths,
+and engine build parameters. All other scripts import from here.
+"""
+import os
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+
+# ── Model ─────────────────────────────────────────────────────────────────────
+MODEL_REPO = "BrembillaNiccolo/functiongemma-270m-ha-full-ft"
+MODEL_DIR  = "/home/nbrem/hf_cache/gridiron-rams-model"
+
+# ── Paths ─────────────────────────────────────────────────────────────────────
+ONNX_PATH   = os.path.join(SCRIPT_DIR, "gemma_thor.onnx")
+ENGINE_PATH  = os.path.join(SCRIPT_DIR, "gemma_thor.engine")
+
+# ── Token / sequence limits ───────────────────────────────────────────────────
+MAX_INPUT_TOKENS  = 320     # maximum input sequence length (trtexec --maxShapes)
+OPT_INPUT_TOKENS  = 256     # optimal input sequence length (trtexec --optShapes)
+MAX_OUTPUT_TOKENS = 64      # max new tokens generated during inference
+MAX_OUTPUT_TOKENS_INFERENCE = 48  # max new tokens during trtexec --testTime
+
+# ── TRT engine build settings ─────────────────────────────────────────────────
+BUILDER_OPT_LEVEL = 4       # trtexec --builderOptimizationLevel (0-5)
+WORKSPACE_MB      = 8000    # trtexec --memPoolSize workspace (MB)
+
+# ── System prompt ─────────────────────────────────────────────────────────────
+SYSTEM_PROMPT = """Convert the user command into Home Assistant JSON.
+Wrap output in [RESPONSE]...[\\RESPONSE]. Use {"error": "unsupported_command"} if unsupported.
+"""
