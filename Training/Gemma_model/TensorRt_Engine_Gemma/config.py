@@ -17,14 +17,14 @@ ONNX_PATH   = os.path.join(SCRIPT_DIR, "gemma_thor.onnx")
 ENGINE_PATH  = os.path.join(SCRIPT_DIR, "gemma_thor.engine")
 
 # ── Token / sequence limits ───────────────────────────────────────────────────
-MAX_INPUT_TOKENS  = 320     # maximum input sequence length (trtexec --maxShapes)
+MAX_INPUT_TOKENS  = 384     # maximum input sequence length (trtexec --maxShapes)
 OPT_INPUT_TOKENS  = 256     # optimal input sequence length (trtexec --optShapes)
-MAX_OUTPUT_TOKENS = 64      # max new tokens generated during inference
-MAX_OUTPUT_TOKENS_INFERENCE = 48  # max new tokens during trtexec --testTime
+MAX_OUTPUT_TOKENS = 128     # max new tokens generated during inference
+MAX_OUTPUT_TOKENS_INFERENCE = 128  # max new tokens during trtexec --testTime
 
 # ── TRT engine build settings ─────────────────────────────────────────────────
 BUILDER_OPT_LEVEL = 4       # trtexec --builderOptimizationLevel (0-5)
-WORKSPACE_MB      = 8000    # trtexec --memPoolSize workspace (MB)
+WORKSPACE_MB      = 4096    # trtexec --memPoolSize workspace (MB)
 
 # ── System prompt ─────────────────────────────────────────────────────────────
 SYSTEM_PROMPT = """Convert the user command into Home Assistant JSON.

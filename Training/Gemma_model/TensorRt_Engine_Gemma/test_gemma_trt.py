@@ -72,7 +72,7 @@ QUICK_TESTS = [
 ]
 
 
-# ── TRT Engine (TRT 10.x execute_async_v3 API) ───────────────────────────────
+# ── TRT Engine (TRT 10.x execute_async_v3 API — KV cache aware) ──────────────
 class GemmaEngine:
     def __init__(self, engine_path: str, tokenizer):
         self.tokenizer = tokenizer
@@ -86,25 +86,41 @@ class GemmaEngine:
             self.engine = runtime.deserialize_cuda_engine(f.read())
         self.context = self.engine.create_execution_context()
 
-        self.input_name  = None
-        self.output_name = None
+        # Discover I/O tensors and detect KV cache
+        self.n_kv_layers = 0
         for i in range(self.engine.num_io_tensors):
             name = self.engine.get_tensor_name(i)
-            if self.engine.get_tensor_mode(name) == trt.TensorIOMode.INPUT:
-                self.input_name = name
-            else:
-                self.output_name = name
+            if name.startswith("past_key_"):
+                self.n_kv_layers += 1
 
-        assert self.input_name and self.output_name, "Engine must have exactly 1 input and 1 output"
+        if self.n_kv_layers > 0:
+            # KV cache engine: read dims from past_key_0 shape (1, kv_heads, -1, head_dim)
+            kv_shape          = self.engine.get_tensor_shape("past_key_0")
+            self.num_kv_heads = int(kv_shape[1])
+            self.head_dim     = int(kv_shape[3])
+            logits_shape      = self.engine.get_tensor_shape("logits")
+            self.vocab_size   = int(logits_shape[-1])
+            # Dummy buffer — TRT requires non-null address even for 0-length tensors
+            self._kv_dummy = torch.zeros(1, dtype=torch.float32, device="cuda")
+            print(f"✓ KV-cache engine: {self.n_kv_layers} layers, "
+                  f"kv_heads={self.num_kv_heads}, head_dim={self.head_dim}, "
+                  f"vocab={self.vocab_size}")
+        else:
+            # Legacy engine: single input/output
+            self.input_name = self.output_name = None
+            for i in range(self.engine.num_io_tensors):
+                name = self.engine.get_tensor_name(i)
+                if self.engine.get_tensor_mode(name) == trt.TensorIOMode.INPUT:
+                    self.input_name = name
+                else:
+                    self.output_name = name
+            assert self.input_name and self.output_name
+            shape = self.engine.get_tensor_shape(self.output_name)
+            self.vocab_size = int(shape[-1])
+            print(f"✓ Legacy engine  input='{self.input_name}'  "
+                  f"output='{self.output_name}'  vocab_size={self.vocab_size}")
 
-        shape = self.engine.get_tensor_shape(self.output_name)
-        self.vocab_size = int(shape[-1])
-        assert self.vocab_size > 0, f"vocab_size={self.vocab_size} — output dim must be static"
-
-        print(f"✓ Engine ready  input='{self.input_name}'  "
-              f"output='{self.output_name}'  vocab_size={self.vocab_size}")
-
-    def _forward(self, ids_gpu: torch.Tensor) -> torch.Tensor:
+    def _forward_legacy(self, ids_gpu: torch.Tensor) -> torch.Tensor:
         seq_len    = ids_gpu.shape[1]
         logits_gpu = torch.empty(
             (1, seq_len, self.vocab_size), dtype=torch.float32, device="cuda"
@@ -118,19 +134,95 @@ class GemmaEngine:
         self.stream.synchronize()
         return logits_gpu
 
+    def _forward_kv(self, input_ids: torch.Tensor,
+                    past_kv: list[torch.Tensor]
+                    ) -> tuple[torch.Tensor, list[torch.Tensor]]:
+        """Single forward with KV cache. Returns (logits, present_kv)."""
+        seq_len     = input_ids.shape[1]
+        past_len    = past_kv[0].shape[2]
+        present_len = past_len + seq_len
+
+        # Bind input_ids
+        self.context.set_input_shape("input_ids", (1, seq_len))
+        self.context.set_tensor_address("input_ids", input_ids.data_ptr())
+
+        # Bind past KV cache (use dummy addr for 0-length tensors)
+        dummy_addr = self._kv_dummy.data_ptr()
+        for i in range(self.n_kv_layers):
+            k, v = past_kv[i * 2], past_kv[i * 2 + 1]
+            self.context.set_input_shape(f"past_key_{i}",   tuple(k.shape))
+            self.context.set_input_shape(f"past_value_{i}", tuple(v.shape))
+            self.context.set_tensor_address(f"past_key_{i}",   k.data_ptr() or dummy_addr)
+            self.context.set_tensor_address(f"past_value_{i}", v.data_ptr() or dummy_addr)
+
+        # Allocate output logits — always (1, 1, vocab) (last-token slice)
+        logits = torch.empty((1, 1, self.vocab_size),
+                             dtype=torch.float32, device="cuda")
+        self.context.set_tensor_address("logits", logits.data_ptr())
+
+        # Allocate present KV outputs
+        present_kv = []
+        for i in range(self.n_kv_layers):
+            pk = torch.empty((1, self.num_kv_heads, present_len, self.head_dim),
+                             dtype=torch.float32, device="cuda")
+            pv = torch.empty((1, self.num_kv_heads, present_len, self.head_dim),
+                             dtype=torch.float32, device="cuda")
+            self.context.set_tensor_address(f"present_key_{i}",   pk.data_ptr())
+            self.context.set_tensor_address(f"present_value_{i}", pv.data_ptr())
+            present_kv.extend([pk, pv])
+
+        ok = self.context.execute_async_v3(stream_handle=self.stream.cuda_stream)
+        if not ok:
+            raise RuntimeError("TRT execute_async_v3 returned False")
+        self.stream.synchronize()
+        return logits, present_kv
+
+    def _check_stop(self, generated: list[int], stop_str: str = "[\\RESPONSE]") -> bool:
+        """Check if generated tokens end with the stop string."""
+        if len(generated) < 3:
+            return False
+        tail = self.tokenizer.decode(generated[-6:], skip_special_tokens=True)
+        return stop_str in tail
+
     def generate(self, input_ids: torch.Tensor, max_new_tokens: int = MAX_OUTPUT_TOKENS_INFERENCE) -> torch.Tensor:
-        eos_id  = self.tokenizer.eos_token_id
-        current = input_ids.to(dtype=torch.int64, device="cuda")
+        eos_id = self.tokenizer.eos_token_id
+
+        if self.n_kv_layers == 0:
+            # Legacy path — no KV cache
+            current = input_ids.to(dtype=torch.int64, device="cuda")
+            generated = []
+            for _ in range(max_new_tokens):
+                logits   = self._forward_legacy(current)
+                next_tok = int(logits[0, -1, :].argmax())
+                generated.append(next_tok)
+                current  = torch.cat(
+                    [current, torch.tensor([[next_tok]], dtype=torch.int64, device="cuda")],
+                    dim=1,
+                )
+                if next_tok == eos_id or self._check_stop(generated):
+                    break
+            return current.cpu()
+
+        # KV cache path — each step feeds 1 token
+        ids = input_ids.to(dtype=torch.int64, device="cuda")
+        past_kv = [
+            torch.empty((1, self.num_kv_heads, 0, self.head_dim),
+                        dtype=torch.float32, device="cuda")
+            for _ in range(self.n_kv_layers * 2)
+        ]
+
+        generated   = []
+        current_ids = ids          # first step: full prompt
         for _ in range(max_new_tokens):
-            logits   = self._forward(current)
+            logits, past_kv = self._forward_kv(current_ids, past_kv)
             next_tok = int(logits[0, -1, :].argmax())
-            current  = torch.cat(
-                [current, torch.tensor([[next_tok]], dtype=torch.int64, device="cuda")],
-                dim=1,
-            )
-            if next_tok == eos_id:
+            generated.append(next_tok)
+            if next_tok == eos_id or self._check_stop(generated):
                 break
-        return current.cpu()
+            current_ids = torch.tensor([[next_tok]], dtype=torch.int64, device="cuda")
+
+        gen_t = torch.tensor([generated], dtype=torch.int64)
+        return torch.cat([input_ids.cpu(), gen_t], dim=1)
 
 
 # ── JSON extraction ───────────────────────────────────────────────────────────
