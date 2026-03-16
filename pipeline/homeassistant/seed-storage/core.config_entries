@@ -1,0 +1,27 @@
+{
+  "version": 1,
+  "minor_version": 5,
+  "key": "core.config_entries",
+  "data": {
+    "entries": [
+      {
+        "created_at": "2024-01-01T00:00:00+00:00",
+        "data": {"llm_hass_api": ["assist"]},
+        "disabled_by": null,
+        "discovery_keys": {},
+        "domain": "mcp_server",
+        "entry_id": "seed_mcp_server_entry",
+        "minor_version": 1,
+        "modified_at": "2024-01-01T00:00:00+00:00",
+        "options": {},
+        "pref_disable_new_entities": false,
+        "pref_disable_polling": false,
+        "source": "user",
+        "subentries": [],
+        "title": "MCP Server",
+        "unique_id": null,
+        "version": 1
+      }
+    ]
+  }
+}

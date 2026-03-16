@@ -1,0 +1,44 @@
+services:
+  ha-seed:
+    image: python:3.12-slim
+    volumes:
+      - ha_config:/config
+      - ./homeassistant/seed-storage:/seed-storage:ro
+      - ./homeassistant/seed.sh:/seed.sh:ro
+    command: sh /seed.sh
+
+  homeassistant:
+    image: ghcr.io/home-assistant/home-assistant:stable
+    container_name: homeassistant
+    restart: unless-stopped
+    privileged: true
+    depends_on:
+      ha-seed:
+        condition: service_completed_successfully
+    volumes:
+      - ha_config:/config
+      - ./homeassistant/configuration.yaml:/config/configuration.yaml:ro
+    ports:
+      - "8123:8123"
+    environment:
+      - TZ=America/Chicago
+
+  agent:
+    build:
+      context: ./agent
+      dockerfile: Dockerfile
+    container_name: agent
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    env_file:
+      - .env
+    environment:
+      - HA_URL=http://homeassistant:8123
+    depends_on:
+      - homeassistant
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+volumes:
+  ha_config:

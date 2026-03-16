@@ -1,0 +1,6 @@
+{
+    "python.defaultInterpreterPath": "${workspaceFolder}/pipeline/agent/.venv/bin/python",
+    "python.analysis.extraPaths": [
+        "${workspaceFolder}/pipeline/agent"
+    ]
+}
