@@ -35,6 +35,8 @@ services:
       - .env
     environment:
       - HA_URL=http://homeassistant:8123
+    volumes:
+      - ./captures:/app/captures
     depends_on:
       - homeassistant
     extra_hosts:

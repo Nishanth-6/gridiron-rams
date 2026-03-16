@@ -7,6 +7,7 @@ from pydantic_ai.mcp import MCPServerSSE
 from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai.providers.openai import OpenAIProvider
 
+from capture import append_capture
 from settings import Settings
 
 
@@ -61,7 +62,9 @@ class ChatResponse(BaseModel):
 @app.post("/chat", response_model=ChatResponse)
 async def chat(req: ChatRequest, request: Request):
     agent: Agent = request.app.state.agent
+    settings: Settings = request.app.state.settings
     result = await agent.run(req.message)
+    append_capture(settings.capture_file, result.all_messages())
     return ChatResponse(response=result.output)
 
 
