@@ -1,0 +1,324 @@
+{
+  "summaries": [
+    {
+      "model": "openai/whisper-tiny [TRT]",
+      "n_samples": 1000,
+      "timing": {
+        "ttft_ms_mean": 20.57,
+        "ttft_ms_std": 3.14,
+        "total_infer_ms_mean": 85.38,
+        "total_infer_ms_std": 37.96,
+        "transcription_rate_cps": 14.42,
+        "tokens_per_sec_mean": 294.78,
+        "rtf_mean": 0.0133
+      },
+      "memory": {
+        "gpu_peak_mb_mean": 14.4,
+        "gpu_peak_mb_max": 52.6,
+        "cpu_delta_mb_mean": 0.1,
+        "engine_mem_used_mb_mean": 536.0,
+        "engine_mem_peak_mb_max": 536.0
+      },
+      "gpu": {
+        "util_mean_pct": 25.67,
+        "util_median_pct": 23.0,
+        "util_source": "nvidia-smi_util+torch_mem"
+      },
+      "energy": {
+        "energy_j_mean": 4.412,
+        "energy_j_total": 4411.9515,
+        "avg_power_w_mean": 54.415,
+        "joules_per_token": 0.16609,
+        "power_source": "tegrastats_board"
+      },
+      "accuracy": {
+        "wer_pct": 11.635,
+        "fuzzy_ratio": 96.61,
+        "fuzzy_partial": 96.1,
+        "levenshtein_norm": 0.9516,
+        "cosine_similarity": 0.8557,
+        "bleu": 0.7801
+      }
+    },
+    {
+      "model": "openai/whisper-tiny",
+      "n_samples": 1000,
+      "timing": {
+        "ttft_ms_mean": 22.04,
+        "ttft_ms_std": 8.61,
+        "total_infer_ms_mean": 166.89,
+        "total_infer_ms_std": 87.13,
+        "transcription_rate_cps": 14.42,
+        "tokens_per_sec_mean": 300.5,
+        "rtf_mean": 0.0248
+      },
+      "memory": {
+        "gpu_peak_mb_mean": 17.6,
+        "gpu_peak_mb_max": 27.2,
+        "cpu_delta_mb_mean": 0.1,
+        "engine_mem_used_mb_mean": 462.0,
+        "engine_mem_peak_mb_max": 462.0
+      },
+      "gpu": {
+        "util_mean_pct": 25.83,
+        "util_median_pct": 29.0,
+        "util_source": "nvidia-smi_util+torch_mem"
+      },
+      "energy": {
+        "energy_j_mean": 7.0136,
+        "energy_j_total": 7013.6028,
+        "avg_power_w_mean": 61.66,
+        "joules_per_token": 0.166659,
+        "power_source": "tegrastats_board"
+      },
+      "accuracy": {
+        "wer_pct": 11.628,
+        "fuzzy_ratio": 96.61,
+        "fuzzy_partial": 96.12,
+        "levenshtein_norm": 0.9517,
+        "cosine_similarity": 0.8556,
+        "bleu": 0.7805
+      }
+    },
+    {
+      "model": "openai/whisper-small [TRT]",
+      "n_samples": 1000,
+      "timing": {
+        "ttft_ms_mean": 25.67,
+        "ttft_ms_std": 2.46,
+        "total_infer_ms_mean": 148.43,
+        "total_infer_ms_std": 75.56,
+        "transcription_rate_cps": 14.45,
+        "tokens_per_sec_mean": 170.94,
+        "rtf_mean": 0.0222
+      },
+      "memory": {
+        "gpu_peak_mb_mean": 17.0,
+        "gpu_peak_mb_max": 53.8,
+        "cpu_delta_mb_mean": 0.0,
+        "engine_mem_used_mb_mean": 1250.0,
+        "engine_mem_peak_mb_max": 1250.0
+      },
+      "gpu": {
+        "util_mean_pct": 44.23,
+        "util_median_pct": 47.5,
+        "util_source": "nvidia-smi_util+torch_mem"
+      },
+      "energy": {
+        "energy_j_mean": 10.0872,
+        "energy_j_total": 10087.2047,
+        "avg_power_w_mean": 101.994,
+        "joules_per_token": 0.440019,
+        "power_source": "tegrastats_board"
+      },
+      "accuracy": {
+        "wer_pct": 6.509,
+        "fuzzy_ratio": 98.27,
+        "fuzzy_partial": 97.89,
+        "levenshtein_norm": 0.9744,
+        "cosine_similarity": 0.9116,
+        "bleu": 0.8636
+      }
+    },
+    {
+      "model": "openai/whisper-small",
+      "n_samples": 1000,
+      "timing": {
+        "ttft_ms_mean": 42.71,
+        "ttft_ms_std": 5.93,
+        "total_infer_ms_mean": 319.85,
+        "total_infer_ms_std": 174.47,
+        "transcription_rate_cps": 14.45,
+        "tokens_per_sec_mean": 158.11,
+        "rtf_mean": 0.0465
+      },
+      "memory": {
+        "gpu_peak_mb_mean": 66.7,
+        "gpu_peak_mb_max": 69.8,
+        "cpu_delta_mb_mean": 0.1,
+        "engine_mem_used_mb_mean": 936.0,
+        "engine_mem_peak_mb_max": 936.0
+      },
+      "gpu": {
+        "util_mean_pct": 32.8,
+        "util_median_pct": 42.5,
+        "util_source": "nvidia-smi_util+torch_mem"
+      },
+      "energy": {
+        "energy_j_mean": 16.9444,
+        "energy_j_total": 16944.3882,
+        "avg_power_w_mean": 70.153,
+        "joules_per_token": 0.320313,
+        "power_source": "tegrastats_board"
+      },
+      "accuracy": {
+        "wer_pct": 6.497,
+        "fuzzy_ratio": 98.27,
+        "fuzzy_partial": 97.9,
+        "levenshtein_norm": 0.9745,
+        "cosine_similarity": 0.9117,
+        "bleu": 0.864
+      }
+    },
+    {
+      "model": "openai/whisper-medium [TRT]",
+      "n_samples": 1000,
+      "timing": {
+        "ttft_ms_mean": 44.66,
+        "ttft_ms_std": 3.68,
+        "total_infer_ms_mean": 273.22,
+        "total_infer_ms_std": 151.15,
+        "transcription_rate_cps": 14.43,
+        "tokens_per_sec_mean": 94.04,
+        "rtf_mean": 0.0398
+      },
+      "memory": {
+        "gpu_peak_mb_mean": 18.5,
+        "gpu_peak_mb_max": 56.5,
+        "cpu_delta_mb_mean": 0.1,
+        "engine_mem_used_mb_mean": 2346.0,
+        "engine_mem_peak_mb_max": 2346.0
+      },
+      "gpu": {
+        "util_mean_pct": 59.37,
+        "util_median_pct": 80.5,
+        "util_source": "nvidia-smi_util+torch_mem"
+      },
+      "energy": {
+        "energy_j_mean": 24.9652,
+        "energy_j_total": 24965.1972,
+        "avg_power_w_mean": 131.293,
+        "joules_per_token": 0.903543,
+        "power_source": "tegrastats_board"
+      },
+      "accuracy": {
+        "wer_pct": 5.811,
+        "fuzzy_ratio": 98.35,
+        "fuzzy_partial": 98.17,
+        "levenshtein_norm": 0.976,
+        "cosine_similarity": 0.9224,
+        "bleu": 0.8785
+      }
+    },
+    {
+      "model": "openai/whisper-medium",
+      "n_samples": 1000,
+      "timing": {
+        "ttft_ms_mean": 74.98,
+        "ttft_ms_std": 3.79,
+        "total_infer_ms_mean": 578.86,
+        "total_infer_ms_std": 322.62,
+        "transcription_rate_cps": 14.43,
+        "tokens_per_sec_mean": 87.62,
+        "rtf_mean": 0.0838
+      },
+      "memory": {
+        "gpu_peak_mb_mean": 162.8,
+        "gpu_peak_mb_max": 171.0,
+        "cpu_delta_mb_mean": 0.1,
+        "engine_mem_used_mb_mean": 2024.0,
+        "engine_mem_peak_mb_max": 2024.0
+      },
+      "gpu": {
+        "util_mean_pct": 48.49,
+        "util_median_pct": 54.0,
+        "util_source": "nvidia-smi_util+torch_mem"
+      },
+      "energy": {
+        "energy_j_mean": 39.7289,
+        "energy_j_total": 39728.9156,
+        "avg_power_w_mean": 82.726,
+        "joules_per_token": 0.779485,
+        "power_source": "tegrastats_board"
+      },
+      "accuracy": {
+        "wer_pct": 5.874,
+        "fuzzy_ratio": 98.34,
+        "fuzzy_partial": 98.16,
+        "levenshtein_norm": 0.9759,
+        "cosine_similarity": 0.9218,
+        "bleu": 0.8778
+      }
+    },
+    {
+      "model": "openai/whisper-large-v3 [TRT]",
+      "n_samples": 1000,
+      "timing": {
+        "ttft_ms_mean": 71.26,
+        "ttft_ms_std": 3.15,
+        "total_infer_ms_mean": 528.59,
+        "total_infer_ms_std": 281.48,
+        "transcription_rate_cps": 14.47,
+        "tokens_per_sec_mean": 47.53,
+        "rtf_mean": 0.0775
+      },
+      "memory": {
+        "gpu_peak_mb_mean": 19.5,
+        "gpu_peak_mb_max": 52.7,
+        "cpu_delta_mb_mean": 0.1,
+        "engine_mem_used_mb_mean": 4192.0,
+        "engine_mem_peak_mb_max": 4192.0
+      },
+      "gpu": {
+        "util_mean_pct": 73.21,
+        "util_median_pct": 89.0,
+        "util_source": "nvidia-smi_util+torch_mem"
+      },
+      "energy": {
+        "energy_j_mean": 65.0566,
+        "energy_j_total": 65056.6274,
+        "avg_power_w_mean": 149.717,
+        "joules_per_token": 2.451782,
+        "power_source": "tegrastats_board"
+      },
+      "accuracy": {
+        "wer_pct": 4.867,
+        "fuzzy_ratio": 98.81,
+        "fuzzy_partial": 98.54,
+        "levenshtein_norm": 0.9818,
+        "cosine_similarity": 0.9332,
+        "bleu": 0.8927
+      }
+    },
+    {
+      "model": "openai/whisper-large-v3",
+      "n_samples": 1000,
+      "timing": {
+        "ttft_ms_mean": 104.16,
+        "ttft_ms_std": 9.94,
+        "total_infer_ms_mean": 747.64,
+        "total_infer_ms_std": 384.48,
+        "transcription_rate_cps": 14.47,
+        "tokens_per_sec_mean": 66.54,
+        "rtf_mean": 0.111
+      },
+      "memory": {
+        "gpu_peak_mb_mean": 264.4,
+        "gpu_peak_mb_max": 276.4,
+        "cpu_delta_mb_mean": 0.3,
+        "engine_mem_used_mb_mean": 3854.0,
+        "engine_mem_peak_mb_max": 3854.0
+      },
+      "gpu": {
+        "util_mean_pct": 55.45,
+        "util_median_pct": 58.5,
+        "util_source": "nvidia-smi_util+torch_mem"
+      },
+      "energy": {
+        "energy_j_mean": 60.1713,
+        "energy_j_total": 60171.2789,
+        "avg_power_w_mean": 92.535,
+        "joules_per_token": 1.233642,
+        "power_source": "tegrastats_board"
+      },
+      "accuracy": {
+        "wer_pct": 4.882,
+        "fuzzy_ratio": 98.81,
+        "fuzzy_partial": 98.54,
+        "levenshtein_norm": 0.9818,
+        "cosine_similarity": 0.933,
+        "bleu": 0.8925
+      }
+    }
+  ]
+}
