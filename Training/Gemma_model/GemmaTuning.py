@@ -32,9 +32,9 @@ from transformers import (
 # ── A100 global optimizations ─────────────────────────────────────────────────
 # TF32: ~2x speedup on A100 matmul with negligible precision loss
 torch.backends.cuda.matmul.allow_tf32 = True
-torch.backends.cudnn.allow_tf32        = True
+torch.backends.cudnn.allow_tf32 = True
 # Enable SDPA memory-efficient and math backends (no flash_attn installed)
-torch.backends.cuda.enable_flash_sdp(False)   # flash_attn not installed
+torch.backends.cuda.enable_flash_sdp(False)  # flash_attn not installed
 torch.backends.cuda.enable_mem_efficient_sdp(True)
 torch.backends.cuda.enable_math_sdp(True)
 # CPU thread tuning: 80 cores / 2 GPUs = 40 per process; 24 workers → 16 for compute
@@ -42,24 +42,46 @@ torch.set_num_threads(16)
 torch.set_num_interop_threads(4)
 
 # ── Config ────────────────────────────────────────────────────────────────────
-MODEL_NAME     = "google/function-gemma-270m"
-DATASET_FILE   = "dataset_final_final.jsonl"
-OUTPUT_DIR     = "outputs_ddp"
-SAVE_DIR       = "output_model"
-HF_REPO        = "BrembillaNiccolo/functiongemma-270m-ha-full-ft_new"
+MODEL_NAME = "google/gemma-3-270m-it"
+DATASET_FILE = "dataset_stream_new_model.jsonl"
+OUTPUT_DIR = "outputs_ddp"
+SAVE_DIR = "output_model"
+HF_REPO = "GridRams/gemma-270m-ha-full-ft_new-model"
 MAX_SEQ_LENGTH = 512  # prompt is now ~15 tokens, plenty of room
-TRAIN_RATIO    = 0.85
-DEBUG_SUBSET   = None   # set to None to train on full dataset
+TRAIN_RATIO = 0.85
+DEBUG_SUBSET = None  # set to None to train on full dataset
 
 # A100-PCIE-40GB + Gemma-270M BF16 + GC: weights≈540MB, optimizer≈1.6GB
 # BUT: Gemma vocab=256128 → logits cast to float32 at loss = batch*512*256K*4B
 # batch=16 → logits float32 ≈ 8 GB, fits comfortably; grad_accum=4 → eff. batch = 128
-PER_DEVICE_BATCH       = 16
-GRAD_ACCUM_STEPS       = 4    # effective batch = 16 * 4 * 2 GPUs = 128
-NUM_DATALOADER_WORKERS = 24   # 24/GPU = 48 total; leaves 32 cores for compute + OS
+PER_DEVICE_BATCH = 16
+GRAD_ACCUM_STEPS = 4  # effective batch = 16 * 4 * 2 GPUs = 128
+NUM_DATALOADER_WORKERS = 24  # 24/GPU = 48 total; leaves 32 cores for compute + OS
 
-SYSTEM_PROMPT = """Convert the user command into Home Assistant JSON.
-Wrap output in [RESPONSE]...[\\RESPONSE]. Use {"error": "unsupported_command"} if unsupported.
+SYSTEM_PROMPT = """You are a Home Assistant tool-call generator.
+
+Return ONLY JSON wrapped in:
+[RESPONSE]
+{ ... }
+[\RESPONSE]
+
+If unsupported or ambiguous, return:
+[RESPONSE]
+{"error":"unsupported_command"}
+[\RESPONSE]
+
+Output exactly ONE tool call.
+
+Tools:
+- HassTurnOn input: {name?, area?, floor?, domain?, device_class?}
+- HassTurnOff input: {name?, area?, floor?, domain?, device_class?}
+- HassLightSet input: {name?, area?, floor?, domain?, color?, temperature?, brightness?}
+    - brightness is 0–100
+    - temperature is int >= 0
+- GetLiveContext input: {}
+
+Schema:
+{"tool_calls":[{"name":"<tool>","input":{...}}]}
 """
 
 
@@ -85,39 +107,44 @@ def make_tokenize_fn(tokenizer, max_seq_length):
     Completion     → labels = token id  (trained on)
     Pre-pad to max_seq_length with numpy for fast multiprocess mapping.
     """
+
     def tokenize(example):
-        query        = example["query"]
-        response     = clean_response(example["response"])
+        query = example["query"]
+        response = clean_response(example["response"])
         response_str = json.dumps(response)
 
-        user_turn = f"{SYSTEM_PROMPT}\n{query}\n"
-        completion = f"[RESPONSE]\n{response_str}\n[\\RESPONSE]"
+        user_turn = (
+            f"<start_of_turn>user\n"
+            f"{SYSTEM_PROMPT}\n{query}<end_of_turn>\n"
+            f"<start_of_turn>model\n"
+        )
+        completion = f"[RESPONSE]\n{response_str}\n[\\RESPONSE]\n<end_of_turn>"
 
-        user_ids       = tokenizer.encode(user_turn,  add_special_tokens=True)
+        user_ids = tokenizer.encode(user_turn, add_special_tokens=True)
         completion_ids = tokenizer.encode(completion, add_special_tokens=False)
-        input_ids      = user_ids + completion_ids
+        input_ids = user_ids + completion_ids
 
         # Truncate — keep full prompt, trim completion if needed
         if len(input_ids) > max_seq_length:
             max_comp = max_seq_length - len(user_ids)
             if max_comp <= 0:
-                user_ids       = user_ids[:max_seq_length - 1]
+                user_ids = user_ids[: max_seq_length - 1]
                 completion_ids = completion_ids[:1]
             else:
                 completion_ids = completion_ids[:max_comp]
             input_ids = user_ids + completion_ids
 
         prompt_len = len(user_ids)
-        seq_len    = len(input_ids)
-        pad_len    = max_seq_length - seq_len
-        pad_id     = tokenizer.pad_token_id
+        seq_len = len(input_ids)
+        pad_len = max_seq_length - seq_len
+        pad_id = tokenizer.pad_token_id
 
         labels = [-100] * prompt_len + completion_ids
 
         return {
-            "input_ids":      np.array(input_ids + [pad_id] * pad_len, dtype=np.int64),
-            "attention_mask": np.array([1] * seq_len + [0] * pad_len,  dtype=np.int64),
-            "labels":         np.array(labels    + [-100]   * pad_len, dtype=np.int64),
+            "input_ids": np.array(input_ids + [pad_id] * pad_len, dtype=np.int64),
+            "attention_mask": np.array([1] * seq_len + [0] * pad_len, dtype=np.int64),
+            "labels": np.array(labels + [-100] * pad_len, dtype=np.int64),
         }
 
     return tokenize
@@ -125,9 +152,9 @@ def make_tokenize_fn(tokenizer, max_seq_length):
 
 # ── Sanity check ──────────────────────────────────────────────────────────────
 def sanity_check(dataset, tokenizer):
-    labels  = dataset[0]["labels"].tolist()
+    labels = dataset[0]["labels"].tolist()
     visible = sum(1 for x in labels if x != -100)
-    masked  = sum(1 for x in labels if x == -100)
+    masked = sum(1 for x in labels if x == -100)
 
     decoded = tokenizer.decode(
         [tokenizer.pad_token_id if x == -100 else x for x in labels]
@@ -174,12 +201,13 @@ def smoke_test(model, tokenizer):
             f"{SYSTEM_PROMPT}\n{q}<end_of_turn>\n"
             f"<start_of_turn>model\n"
         )
-        inputs = tokenizer(prompt, return_tensors="pt", add_special_tokens=True).to(model.device)
+        inputs = tokenizer(prompt, return_tensors="pt", add_special_tokens=True).to(
+            model.device
+        )
         with torch.no_grad():
             output = model.generate(**inputs, max_new_tokens=128, do_sample=False)
         generated = tokenizer.decode(
-            output[0][inputs["input_ids"].shape[1]:],
-            skip_special_tokens=True
+            output[0][inputs["input_ids"].shape[1] :], skip_special_tokens=True
         ).strip()
         print(f"Q: {q}")
         print(f"A: {generated}")
@@ -189,7 +217,7 @@ def smoke_test(model, tokenizer):
 # ── Main ──────────────────────────────────────────────────────────────────────
 def main():
     local_rank = int(os.environ.get("LOCAL_RANK", 0))
-    is_main    = is_main_process()
+    is_main = is_main_process()
 
     if is_main:
         print(f"Loading model  : {MODEL_NAME}")
@@ -209,7 +237,7 @@ def main():
         device_map={"": local_rank},
         attn_implementation="eager",         # required for Gemma3 training
     )
-    model.config.use_cache = False           # required with gradient checkpointing
+    model.config.use_cache = False  # required with gradient checkpointing
 
     # torch.compile: fuses ops, removes Python overhead — major win on A100
     if is_main:
@@ -219,8 +247,7 @@ def main():
 
     # ── Dataset ───────────────────────────────────────────────────────────────
     dataset = cast(
-        Dataset,
-        load_dataset("json", data_files=DATASET_FILE, split="train")
+        Dataset, load_dataset("json", data_files=DATASET_FILE, split="train")
     )
     dataset = dataset.shuffle(seed=42)
 
@@ -229,8 +256,8 @@ def main():
         dataset = dataset.select(range(DEBUG_SUBSET))
 
     train_size = int(TRAIN_RATIO * len(dataset))
-    train_ds   = dataset.select(range(train_size))
-    val_ds     = dataset.select(range(train_size, len(dataset)))
+    train_ds = dataset.select(range(train_size))
+    val_ds = dataset.select(range(train_size, len(dataset)))
 
     if is_main:
         print(f"Train: {len(train_ds)} | Val: {len(val_ds)}")
@@ -241,7 +268,7 @@ def main():
     train_dataset = train_ds.map(
         tokenize_fn,
         remove_columns=train_ds.column_names,
-        num_proc=40,                          # half the 80 cores
+        num_proc=40,  # half the 80 cores
         desc="Tokenizing train",
     )
     val_dataset = val_ds.map(
@@ -265,29 +292,26 @@ def main():
     training_args = TrainingArguments(
         output_dir=OUTPUT_DIR,
         num_train_epochs=3,
-
         # Batch
         per_device_train_batch_size=PER_DEVICE_BATCH,
         per_device_eval_batch_size=PER_DEVICE_BATCH,
         gradient_accumulation_steps=GRAD_ACCUM_STEPS,
-
         # Optimizer — fused AdamW is fastest on CUDA
-        learning_rate = 5e-6,
+        learning_rate=5e-6,
         lr_scheduler_type="cosine",
         warmup_ratio=0.05,
         weight_decay=0.01,
         max_grad_norm=1.0,
         optim="adamw_torch_fused",
-
         # Precision — BF16: A100 native, same throughput as FP16 but more stable
         bf16=True,
         fp16=False,
-        tf32=True,                            # A100 TF32 for matmul (~2x speedup)
-
+        tf32=True,  # A100 TF32 for matmul (~2x speedup)
         # Memory
         gradient_checkpointing=True,
-        gradient_checkpointing_kwargs={"use_reentrant": False},  # faster non-reentrant GC
-
+        gradient_checkpointing_kwargs={
+            "use_reentrant": False
+        },  # faster non-reentrant GC
         # Logging & eval
         logging_steps=10,
         eval_strategy="steps",
@@ -298,18 +322,15 @@ def main():
         load_best_model_at_end=True,
         metric_for_best_model="eval_loss",
         greater_is_better=False,
-
         # Dataloader — 24 persistent workers + prefetch 4 batches ahead per GPU
         dataloader_num_workers=NUM_DATALOADER_WORKERS,
         dataloader_pin_memory=True,
         dataloader_prefetch_factor=4,
-        dataloader_persistent_workers=True,   # keeps workers alive across epochs (~10s saved/epoch)
-
+        dataloader_persistent_workers=True,  # keeps workers alive across epochs (~10s saved/epoch)
         # DDP — 500MB buckets = fewer gradient sync rounds over PCIe (no NVLink on this machine)
         ddp_find_unused_parameters=False,
         ddp_bucket_cap_mb=500,
-        ddp_broadcast_buffers=False,          # no buffer params change; skip unnecessary sync
-
+        ddp_broadcast_buffers=False,  # no buffer params change; skip unnecessary sync
         # Misc
         report_to="none",
         seed=42,
@@ -331,7 +352,9 @@ def main():
     trainer_stats = trainer.train()
 
     if is_main:
-        print(f"Training time   : {round(trainer_stats.metrics['train_runtime'] / 60, 2)} min")
+        print(
+            f"Training time   : {round(trainer_stats.metrics['train_runtime'] / 60, 2)} min"
+        )
         print(f"Final train loss: {trainer_stats.metrics['train_loss']:.4f}")
 
     # ── Save ──────────────────────────────────────────────────────────────────

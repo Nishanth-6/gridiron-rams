@@ -26,75 +26,97 @@ from transformers import AutoTokenizer, AutoModelForCausalLM
 # ── Must match GemmaTuning.py exactly ────────────────────────────────────────
 DEFAULT_MODEL = "output_model"
 
-SYSTEM_PROMPT = """Convert the user command into Home Assistant JSON.
-Wrap output in [RESPONSE]...[\\RESPONSE]. Use {"error": "unsupported_command"} if unsupported.
+SYSTEM_PROMPT = """You are a Home Assistant tool-call generator.
+
+Return ONLY JSON wrapped in:
+[RESPONSE]
+{ ... }
+[\RESPONSE]
+
+If unsupported or ambiguous, return:
+[RESPONSE]
+{"error":"unsupported_command"}
+[\RESPONSE]
+
+Output exactly ONE tool call.
+
+Tools:
+- HassTurnOn input: {name?, area?, floor?, domain?, device_class?}
+- HassTurnOff input: {name?, area?, floor?, domain?, device_class?}
+- HassLightSet input: {name?, area?, floor?, domain?, color?, temperature?, brightness?}
+    - brightness is 0–100
+    - temperature is int >= 0
+- GetLiveContext input: {}
+
+Schema:
+{"tool_calls":[{"name":"<tool>","input":{...}}]}
 """
 
 # ── Test cases ────────────────────────────────────────────────────────────────
 @dataclass
 class TestCase:
-    cmd:             str
-    expected_action: str
-    expected_data:   dict = field(default_factory=dict)
-    note:            str  = ""
+    cmd:           str
+    expected_tool: str
+    expected_input: dict = field(default_factory=dict)
+    note:          str = ""
 
 TESTS = [
     # ── Basic on / off / toggle ───────────────────────────────────────────────
-    TestCase("turn on the living room lights",             "light.turn_on",  {},                          "simple on"),
-    TestCase("turn off the kitchen lights",                "light.turn_off", {},                          "simple off"),
-    TestCase("toggle the hallway light",                   "light.toggle",   {},                          "toggle"),
-    TestCase("switch on the coffee machine",               "switch.on",      {},                          "switch on"),
-    TestCase("switch off the fan",                         "switch.off",     {},                          "switch off"),
+    TestCase("turn on the living room lights",             "HassTurnOn",   {},                          "simple on"),
+    TestCase("turn off the kitchen lights",                "HassTurnOff",  {},                          "simple off"),
+    TestCase("toggle the hallway light",                   "HassTurnOn",   {},                          "toggle"),
+    TestCase("switch on the coffee machine",               "HassTurnOn",   {},                          "switch on"),
+    TestCase("switch off the fan",                         "HassTurnOff",  {},                          "switch off"),
 
     # ── Brightness ────────────────────────────────────────────────────────────
-    TestCase("set the bedroom lights to 50%",              "light.turn_on",  {"brightness_pct": 50},      "brightness 50%"),
-    TestCase("dim the living room to 20 percent",          "light.turn_on",  {"brightness_pct": 20},      "brightness 20%"),
-    TestCase("set the kitchen lights to full brightness",  "light.turn_on",  {"brightness_pct": 100} or {"brightness": 255},     "brightness 100%"),
-    TestCase("make the office light brighter",             "light.turn_on",  {},                          "brightness vague"),
+    TestCase("set the bedroom lights to 50%",              "HassLightSet", {"brightness": 50},           "brightness 50%"),
+    TestCase("dim the living room to 20 percent",          "HassLightSet", {"brightness": 20},           "brightness 20%"),
+    TestCase("set the kitchen lights to full brightness",  "HassLightSet", {"brightness": 100},          "brightness 100%"),
+    TestCase("make the office light brighter",             "HassTurnOn",   {},                           "brightness vague"),
 
     # ── Colors ────────────────────────────────────────────────────────────────
-    TestCase("make the living room lights red",            "light.turn_on",  {},                          "color red"),
-    TestCase("change the bedroom light to blue",           "light.turn_on",  {},                          "color blue"),
-    TestCase("set the kitchen light to warm white",        "light.turn_on",  {},                          "color warm white"),
-    TestCase("set the office light to 4000 kelvin",        "light.turn_on",  {"color_temp_kelvin": 4000}, "color temp kelvin"),
+    TestCase("make the living room lights red",            "HassLightSet", {},                            "color red"),
+    TestCase("change the bedroom light to blue",           "HassLightSet", {},                            "color blue"),
+    TestCase("set the kitchen light to warm white",        "HassLightSet", {},                            "color warm white"),
+    TestCase("set the office light to 4000 kelvin",        "HassLightSet", {"temperature": 4000},        "color temp kelvin"),
 
-    # ── Effects ───────────────────────────────────────────────────────────────
-    TestCase("enable colorloop on the dining room light",  "light.turn_on",  {"effect": "colorloop"},     "effect colorloop"),
-    TestCase("enable pulse mode on the living room light", "light.turn_on",  {},                          "effect pulse"),
-    TestCase("enable rainbow mode on the bedroom light",   "light.turn_on",  {},                          "effect rainbow"),
-
-    # ── Transitions ───────────────────────────────────────────────────────────
-    TestCase("turn on the attic light over 5 seconds",    "light.turn_on",  {"transition": 5},            "transition 5s"),
-    TestCase("turn off the hallway light slowly",          "light.turn_off", {},                          "transition vague"),
+    # ── Area / domain / device_class ─────────────────────────────────────────-
+    TestCase("turn on all the lights in the attic",       "HassTurnOn",   {"area": "attic", "domain": ["light"]}, "area+domain"),
+    TestCase("turn off all switches",                     "HassTurnOff",  {"domain": ["switch"]},        "domain only"),
+    TestCase("turn off the kitchen blind",                "HassTurnOff",  {"area": "kitchen", "device_class": ["blind"]}, "device_class"),
 
     # ── Multi-entity ──────────────────────────────────────────────────────────
-    TestCase("turn on the living room and kitchen lights", "light.turn_on",  {},                          "multi-entity"),
+    TestCase("turn on the living room and kitchen lights", "HassTurnOn",   {},                             "multi-entity"),
 
     # ── Unsupported ───────────────────────────────────────────────────────────
-    TestCase("play some music in the kitchen",             "error",          {},                          "unsupported: music"),
-    TestCase("set the thermostat to 72 degrees",           "error",          {},                          "unsupported: thermostat"),
-    TestCase("activate the security system",               "error",          {},                          "unsupported: security"),
-    TestCase("turn on the TV",                             "error",          {},                          "unsupported: TV"),
-    TestCase("set the air purifier to max",                "error",          {},                          "unsupported: purifier"),
+    TestCase("play some music in the kitchen",             "error",         {},                           "unsupported: music"),
+    TestCase("set the thermostat to 72 degrees",           "error",         {},                           "unsupported: thermostat"),
+    TestCase("activate the security system",               "error",         {},                           "unsupported: security"),
+    TestCase("turn on the TV",                             "error",         {},                           "unsupported: TV"),
+    TestCase("set the air purifier to max",                "error",         {},                           "unsupported: purifier"),
 ]
 
 QUICK_TESTS = [
-    TestCase("turn on the living room lights",             "light.turn_on",  {},                      "simple on"),
-    TestCase("turn off the kitchen lights",                "light.turn_off", {},                      "simple off"),
-    TestCase("toggle the hallway light",                   "light.toggle",   {},                      "toggle"),
-    TestCase("set the bedroom lights to 50%",              "light.turn_on",  {"brightness_pct": 50},  "brightness"),
-    TestCase("make the living room lights red",            "light.turn_on",  {},                      "color"),
-    TestCase("enable colorloop on the dining room light",  "light.turn_on",  {"effect": "colorloop"}, "effect"),
-    TestCase("switch on the coffee machine",               "switch.on",      {},                      "switch on"),
-    TestCase("switch off the fan",                         "switch.off",     {},                      "switch off"),
-    TestCase("play some music",                            "error",          {},                      "unsupported"),
-    TestCase("set the thermostat to 72 degrees",           "error",          {},                      "unsupported"),
+    TestCase("turn on the living room lights",             "HassTurnOn",   {},                      "simple on"),
+    TestCase("turn off the kitchen lights",                "HassTurnOff",  {},                      "simple off"),
+    TestCase("toggle the hallway light",                   "HassTurnOn",   {},                      "toggle"),
+    TestCase("set the bedroom lights to 50%",              "HassLightSet", {"brightness": 50},      "brightness"),
+    TestCase("make the living room lights red",            "HassLightSet", {},                      "color"),
+    TestCase("set the office light to 4000 kelvin",        "HassLightSet", {"temperature": 4000},  "temperature"),
+    TestCase("switch on the coffee machine",               "HassTurnOn",   {},                      "switch on"),
+    TestCase("switch off the fan",                         "HassTurnOff",  {},                      "switch off"),
+    TestCase("play some music",                            "error",        {},                      "unsupported"),
+    TestCase("set the thermostat to 72 degrees",           "error",        {},                      "unsupported"),
 ]
 
 # ── JSON extraction ───────────────────────────────────────────────────────────
 _RESPONSE_RE = re.compile(r"\[RESPONSE\](.*?)\[\\*RESPONSE\]", re.DOTALL)
 
 def extract_json(raw: str) -> dict:
+    if "<end_of_turn>" in raw:
+        raw = raw.split("<end_of_turn>", 1)[0]
+    if "```" in raw:
+        raw = raw.split("```", 1)[0]
     m = _RESPONSE_RE.search(raw)
     if m:
         raw = m.group(1).strip()
@@ -111,29 +133,29 @@ def extract_json(raw: str) -> dict:
 def score(result: dict, tc: TestCase) -> tuple[bool, list[str]]:
     issues = []
 
-    if tc.expected_action == "error":
+    if tc.expected_tool == "error":
         if "error" not in result:
             issues.append(f"expected error, got: {json.dumps(result)[:80]}")
         return len(issues) == 0, issues
 
-    actions = result.get("actions", [])
-    if not actions:
-        issues.append("missing 'actions' in output")
+    tool_calls = result.get("tool_calls", [])
+    if not tool_calls:
+        issues.append("missing 'tool_calls' in output")
         return False, issues
 
-    got_action = actions[0].get("action", "")
-    if got_action != tc.expected_action:
-        issues.append(f"action: expected={tc.expected_action}  got={got_action}")
+    got_tool = tool_calls[0].get("name", "")
+    expected_tools = (
+        tc.expected_tool if isinstance(tc.expected_tool, (list, tuple)) else [tc.expected_tool]
+    )
+    if got_tool not in expected_tools:
+        issues.append(f"tool: expected={expected_tools}  got={got_tool}")
 
-    got_data = actions[0].get("data", {})
-    for key, expected_val in tc.expected_data.items():
-        if key not in got_data:
-            issues.append(f"missing data.{key}")
-        elif expected_val is not None and got_data[key] != expected_val:
-            issues.append(f"data.{key}: expected={expected_val}  got={got_data[key]}")
-
-    if "entity_id" not in actions[0].get("target", {}):
-        issues.append("missing target.entity_id")
+    got_input = tool_calls[0].get("input", {})
+    for key, expected_val in tc.expected_input.items():
+        if key not in got_input:
+            issues.append(f"missing input.{key}")
+        elif expected_val is not None and got_input[key] != expected_val:
+            issues.append(f"input.{key}: expected={expected_val}  got={got_input[key]}")
 
     return len(issues) == 0, issues
 
