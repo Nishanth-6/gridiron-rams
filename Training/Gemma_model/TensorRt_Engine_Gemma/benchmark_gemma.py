@@ -6,7 +6,7 @@ Metrics (matching whisper benchmark table style):
   Timing  : TTFT, Total infer, Tokens/s, Input tokens/s
   Energy  : Energy/sample J, Avg board power W, Joules/token  (via jtop / tegrastats)
   Memory  : GPU peak MB (mean, max)
-  Accuracy: Exact-JSON match, Action accuracy, JSON validity,
+  Accuracy: Exact-JSON match, Tool accuracy, JSON validity,
             FuzzyWuzzy ratio/partial, Levenshtein (norm), BLEU
 
 Validation set: last 15% of dataset_final_final.jsonl (same split as GemmaTuning.py)
@@ -25,11 +25,12 @@ import torch
 import tensorrt as trt
 from dataclasses import dataclass, field
 from typing import Optional
-from transformers import AutoTokenizer
+from transformers import AutoTokenizer, AutoModelForCausalLM
 
 # ── Try optional accuracy deps ────────────────────────────────────────────────
 try:
     from fuzzywuzzy import fuzz
+
     HAS_FUZZ = True
 except ImportError:
     HAS_FUZZ = False
@@ -38,6 +39,7 @@ except ImportError:
 try:
     from nltk.translate.bleu_score import sentence_bleu, SmoothingFunction
     import nltk
+
     try:
         nltk.data.find("tokenizers/punkt")
     except LookupError:
@@ -49,10 +51,12 @@ except ImportError:
 
 try:
     import Levenshtein as lev
+
     HAS_LEV = True
 except ImportError:
     try:
         from rapidfuzz.distance import Levenshtein as lev  # type: ignore
+
         HAS_LEV = True
     except ImportError:
         HAS_LEV = False
@@ -60,17 +64,24 @@ except ImportError:
 
 # ── Config (must match GemmaTuning.py) ───────────────────────────────────────
 try:
-    from config import ENGINE_PATH, MODEL_DIR, MAX_OUTPUT_TOKENS_INFERENCE, SYSTEM_PROMPT
+    from config import (
+        ENGINE_PATH,
+        MODEL_DIR,
+        MODEL_REPO,
+        MAX_OUTPUT_TOKENS_INFERENCE,
+        SYSTEM_PROMPT,
+    )
 except ImportError:
-    ENGINE_PATH                = "gemma_thor-engine"
-    MODEL_DIR                  = "output_model"
+    ENGINE_PATH = "gemma_thor-engine"
+    MODEL_DIR = "output_model"
+    MODEL_REPO = "GridRams/gemma-270m-ha-full-ft_new-model"
     MAX_OUTPUT_TOKENS_INFERENCE = 64
     SYSTEM_PROMPT = """Convert the user command into Home Assistant JSON.
 Wrap output in [RESPONSE]...[\\RESPONSE]. Use {"error": "unsupported_command"} if unsupported.
 """
 
-DATASET_FILE = "dataset_final_final.jsonl"
-TRAIN_RATIO  = 0.85   # must match GemmaTuning.py
+DATASET_FILE = "dataset_stream_new_model.jsonl"
+TRAIN_RATIO = 0.85  # must match GemmaTuning.py
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -82,10 +93,10 @@ def load_val_set(path: str, n: Optional[int] = None):
         rows = [json.loads(l) for l in f if l.strip()]
 
     rng = random.Random(42)
-    rng.shuffle(rows)                       # same seed as GemmaTuning.py
+    rng.shuffle(rows)  # same seed as GemmaTuning.py
 
-    split  = int(TRAIN_RATIO * len(rows))
-    val    = rows[split:]
+    split = int(TRAIN_RATIO * len(rows))
+    val = rows[split:]
 
     if n:
         val = val[:n]
@@ -100,9 +111,9 @@ def load_val_set(path: str, n: Optional[int] = None):
 class GemmaEngine:
     def __init__(self, engine_path: str, tokenizer):
         self.tokenizer = tokenizer
-        self.stream    = torch.cuda.Stream()
+        self.stream = torch.cuda.Stream()
 
-        logger  = trt.Logger(trt.Logger.WARNING)
+        logger = trt.Logger(trt.Logger.WARNING)
         runtime = trt.Runtime(logger)
         with open(engine_path, "rb") as f:
             self.engine = runtime.deserialize_cuda_engine(f.read())
@@ -116,16 +127,18 @@ class GemmaEngine:
                 self.n_kv_layers += 1
 
         if self.n_kv_layers > 0:
-            kv_shape          = self.engine.get_tensor_shape("past_key_0")
+            kv_shape = self.engine.get_tensor_shape("past_key_0")
             self.num_kv_heads = int(kv_shape[1])
-            self.head_dim     = int(kv_shape[3])
-            logits_shape      = self.engine.get_tensor_shape("logits")
-            self.vocab_size   = int(logits_shape[-1])
+            self.head_dim = int(kv_shape[3])
+            logits_shape = self.engine.get_tensor_shape("logits")
+            self.vocab_size = int(logits_shape[-1])
             # Dummy buffer — TRT requires non-null address even for 0-length tensors
             self._kv_dummy = torch.zeros(1, dtype=torch.float32, device="cuda")
-            print(f"✓ KV-cache engine: {self.n_kv_layers} layers, "
-                  f"kv_heads={self.num_kv_heads}, head_dim={self.head_dim}, "
-                  f"vocab={self.vocab_size}")
+            print(
+                f"✓ KV-cache engine: {self.n_kv_layers} layers, "
+                f"kv_heads={self.num_kv_heads}, head_dim={self.head_dim}, "
+                f"vocab={self.vocab_size}"
+            )
         else:
             self.input_name = self.output_name = None
             for i in range(self.engine.num_io_tensors):
@@ -136,14 +149,16 @@ class GemmaEngine:
                     self.output_name = name
             shape = self.engine.get_tensor_shape(self.output_name)
             self.vocab_size = int(shape[-1])
-            print(f"✓ Legacy engine  input='{self.input_name}'  "
-                  f"output='{self.output_name}'  vocab={self.vocab_size}")
+            print(
+                f"✓ Legacy engine  input='{self.input_name}'  "
+                f"output='{self.output_name}'  vocab={self.vocab_size}"
+            )
 
     def _forward_legacy(self, ids_gpu: torch.Tensor) -> torch.Tensor:
         seq = ids_gpu.shape[1]
         out = torch.empty((1, seq, self.vocab_size), dtype=torch.float32, device="cuda")
         self.context.set_input_shape(self.input_name, (1, seq))
-        self.context.set_tensor_address(self.input_name,  ids_gpu.data_ptr())
+        self.context.set_tensor_address(self.input_name, ids_gpu.data_ptr())
         self.context.set_tensor_address(self.output_name, out.data_ptr())
         ok = self.context.execute_async_v3(stream_handle=self.stream.cuda_stream)
         if not ok:
@@ -151,11 +166,11 @@ class GemmaEngine:
         self.stream.synchronize()
         return out
 
-    def _forward_kv(self, input_ids: torch.Tensor,
-                    past_kv: list[torch.Tensor]
-                    ) -> tuple[torch.Tensor, list[torch.Tensor]]:
-        seq_len     = input_ids.shape[1]
-        past_len    = past_kv[0].shape[2]
+    def _forward_kv(
+        self, input_ids: torch.Tensor, past_kv: list[torch.Tensor]
+    ) -> tuple[torch.Tensor, list[torch.Tensor]]:
+        seq_len = input_ids.shape[1]
+        past_len = past_kv[0].shape[2]
         present_len = past_len + seq_len
 
         self.context.set_input_shape("input_ids", (1, seq_len))
@@ -164,22 +179,31 @@ class GemmaEngine:
         dummy_addr = self._kv_dummy.data_ptr()
         for i in range(self.n_kv_layers):
             k, v = past_kv[i * 2], past_kv[i * 2 + 1]
-            self.context.set_input_shape(f"past_key_{i}",   tuple(k.shape))
+            self.context.set_input_shape(f"past_key_{i}", tuple(k.shape))
             self.context.set_input_shape(f"past_value_{i}", tuple(v.shape))
-            self.context.set_tensor_address(f"past_key_{i}",   k.data_ptr() or dummy_addr)
-            self.context.set_tensor_address(f"past_value_{i}", v.data_ptr() or dummy_addr)
+            self.context.set_tensor_address(f"past_key_{i}", k.data_ptr() or dummy_addr)
+            self.context.set_tensor_address(
+                f"past_value_{i}", v.data_ptr() or dummy_addr
+            )
 
-        logits = torch.empty((1, 1, self.vocab_size),
-                             dtype=torch.float32, device="cuda")
+        logits = torch.empty(
+            (1, 1, self.vocab_size), dtype=torch.float32, device="cuda"
+        )
         self.context.set_tensor_address("logits", logits.data_ptr())
 
         present_kv = []
         for i in range(self.n_kv_layers):
-            pk = torch.empty((1, self.num_kv_heads, present_len, self.head_dim),
-                             dtype=torch.float32, device="cuda")
-            pv = torch.empty((1, self.num_kv_heads, present_len, self.head_dim),
-                             dtype=torch.float32, device="cuda")
-            self.context.set_tensor_address(f"present_key_{i}",   pk.data_ptr())
+            pk = torch.empty(
+                (1, self.num_kv_heads, present_len, self.head_dim),
+                dtype=torch.float32,
+                device="cuda",
+            )
+            pv = torch.empty(
+                (1, self.num_kv_heads, present_len, self.head_dim),
+                dtype=torch.float32,
+                device="cuda",
+            )
+            self.context.set_tensor_address(f"present_key_{i}", pk.data_ptr())
             self.context.set_tensor_address(f"present_value_{i}", pv.data_ptr())
             present_kv.extend([pk, pv])
 
@@ -196,45 +220,52 @@ class GemmaEngine:
         tail = self.tokenizer.decode(generated[-6:], skip_special_tokens=True)
         return stop_str in tail
 
-    def generate_timed(self, input_ids: torch.Tensor,
-                       max_new_tokens: int = MAX_OUTPUT_TOKENS_INFERENCE):
+    def generate_timed(
+        self, input_ids: torch.Tensor, max_new_tokens: int = MAX_OUTPUT_TOKENS_INFERENCE
+    ):
         """
         Returns (output_ids_cpu, ttft_ms, total_ms, n_new_tokens).
         TTFT = time until first new token is produced.
         """
-        eos_id  = self.tokenizer.eos_token_id
+        eos_id = self.tokenizer.eos_token_id
         ttft_ms = None
         t_start = time.perf_counter()
 
         if self.n_kv_layers == 0:
             # Legacy path
-            current   = input_ids.to(dtype=torch.int64, device="cuda")
+            current = input_ids.to(dtype=torch.int64, device="cuda")
             generated = []
             for step in range(max_new_tokens):
-                logits   = self._forward_legacy(current)
+                logits = self._forward_legacy(current)
                 next_tok = int(logits[0, -1, :].argmax())
                 if step == 0:
                     ttft_ms = (time.perf_counter() - t_start) * 1000
                 generated.append(next_tok)
                 current = torch.cat(
-                    [current, torch.tensor([[next_tok]], dtype=torch.int64, device="cuda")],
+                    [
+                        current,
+                        torch.tensor([[next_tok]], dtype=torch.int64, device="cuda"),
+                    ],
                     dim=1,
                 )
                 if next_tok == eos_id or self._check_stop(generated):
                     break
             total_ms = (time.perf_counter() - t_start) * 1000
-            n_new    = current.shape[1] - input_ids.shape[1]
+            n_new = current.shape[1] - input_ids.shape[1]
             return current.cpu(), ttft_ms or total_ms, total_ms, n_new
 
         # KV cache path
         ids = input_ids.to(dtype=torch.int64, device="cuda")
         past_kv = [
-            torch.empty((1, self.num_kv_heads, 0, self.head_dim),
-                        dtype=torch.float32, device="cuda")
+            torch.empty(
+                (1, self.num_kv_heads, 0, self.head_dim),
+                dtype=torch.float32,
+                device="cuda",
+            )
             for _ in range(self.n_kv_layers * 2)
         ]
 
-        generated   = []
+        generated = []
         current_ids = ids
         for step in range(max_new_tokens):
             logits, past_kv = self._forward_kv(current_ids, past_kv)
@@ -247,84 +278,220 @@ class GemmaEngine:
             current_ids = torch.tensor([[next_tok]], dtype=torch.int64, device="cuda")
 
         total_ms = (time.perf_counter() - t_start) * 1000
-        n_new    = len(generated)
-        gen_t    = torch.tensor([generated], dtype=torch.int64)
-        output   = torch.cat([input_ids.cpu(), gen_t], dim=1)
+        n_new = len(generated)
+        gen_t = torch.tensor([generated], dtype=torch.int64)
+        output = torch.cat([input_ids.cpu(), gen_t], dim=1)
+        return output, ttft_ms or total_ms, total_ms, n_new
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# 2b. HF MODEL (native transformers, for comparison)
+# ══════════════════════════════════════════════════════════════════════════════
+class HFGemmaEngine:
+    """Wraps a HuggingFace model with the same generate_timed() interface."""
+
+    def __init__(self, model_name_or_path: str, tokenizer):
+        self.tokenizer = tokenizer
+        print(f"Loading HF model: {model_name_or_path}")
+        self.model = AutoModelForCausalLM.from_pretrained(
+            model_name_or_path,
+            torch_dtype=torch.bfloat16,
+            device_map="auto",
+        )
+        self.model.eval()
+        print(
+            f"✓ HF model loaded  ({sum(p.numel() for p in self.model.parameters())/1e6:.1f}M params)"
+        )
+
+    def _check_stop(self, generated: list[int], stop_str: str = "[\\RESPONSE]") -> bool:
+        if len(generated) < 3:
+            return False
+        tail = self.tokenizer.decode(generated[-6:], skip_special_tokens=True)
+        return stop_str in tail
+
+    def generate_timed(
+        self, input_ids: torch.Tensor, max_new_tokens: int = MAX_OUTPUT_TOKENS_INFERENCE
+    ):
+        eos_id = self.tokenizer.eos_token_id
+        ids = input_ids.to(self.model.device)
+        ttft_ms = None
+        t_start = time.perf_counter()
+
+        generated = []
+        past_key_values = None
+        current_ids = ids
+
+        with torch.no_grad():
+            for step in range(max_new_tokens):
+                outputs = self.model(
+                    input_ids=current_ids,
+                    past_key_values=past_key_values,
+                    use_cache=True,
+                )
+                next_tok = int(outputs.logits[0, -1, :].argmax())
+                past_key_values = outputs.past_key_values
+                if step == 0:
+                    ttft_ms = (time.perf_counter() - t_start) * 1000
+                generated.append(next_tok)
+                if next_tok == eos_id or self._check_stop(generated):
+                    break
+                current_ids = torch.tensor(
+                    [[next_tok]], dtype=torch.long, device=self.model.device
+                )
+
+        total_ms = (time.perf_counter() - t_start) * 1000
+        n_new = len(generated)
+        gen_t = torch.tensor([generated], dtype=torch.long)
+        output = torch.cat([input_ids.cpu(), gen_t], dim=1)
         return output, ttft_ms or total_ms, total_ms, n_new
 
 
 # ══════════════════════════════════════════════════════════════════════════════
 # 3. POWER / ENERGY  (Jetson: tegrastats or jtop)
 # ══════════════════════════════════════════════════════════════════════════════
+def _nvml_init_handle():
+    try:
+        import pynvml
+
+        pynvml.nvmlInit()
+        return pynvml.nvmlDeviceGetHandleByIndex(0), pynvml
+    except Exception:
+        return None, None
+
+
+def _nvml_gpu_power_mw(handle, pynvml_mod) -> float:
+    try:
+        return float(pynvml_mod.nvmlDeviceGetPowerUsage(handle))
+    except Exception:
+        return 0.0
+
+
+def _smi_gpu_power_w() -> float:
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=power.draw", "--format=csv,noheader,nounits"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+        ).strip()
+        val = out.splitlines()[0].strip()
+        return float(val) if val not in ("[N/A]", "N/A", "") else 0.0
+    except Exception:
+        return 0.0
+
+
+def _has_tegrastats() -> bool:
+    try:
+        subprocess.run(
+            ["tegrastats", "--interval", "100", "--stop"],
+            capture_output=True,
+            timeout=2,
+            check=False,
+        )
+        return True
+    except Exception:
+        return False
+
+
+def _parse_tegrastats_total_power_mw(line: str) -> float:
+    """Get GPU power in mW from a tegrastats line. Example line:
+    03-16-2026 15:13:31 RAM 30866/125772MB (lfb 105x4MB) CPU [4%@972,0%@972,0%@972,2%@972,2%@972,2%@972,0%@972,0%@972,1%@972,3%@972,1%@972,0%@972,4%@972,2%@972] cpu@37.406C tj@37.406C soc012@36.968C soc345@35.437C VDD_GPU 1976mW/1976mW VDD_CPU_SOC_MSS 3952mW/3952mW VIN_SYS_5V0 5140mW/5191mW VIN 15020mW/15744mW
+
+    """
+    match = re.search(r"VDD_GPU\s+(\d+)mW/\d+mW", line)
+    if match:
+        return float(match.group(1))
+    return 0.0
+
+
 class PowerMonitor:
     """
-    Polls tegrastats every 100 ms and averages GPU + CPU power.
-    Falls back gracefully if tegrastats is unavailable.
+    Matches Whisper benchmark power collection strategy:
+      1) tegrastats summed-rail board power (Jetson primary)
+      2) nvidia-smi GPU power.draw fallback
+      3) NVML power fallback
     """
+
     def __init__(self, interval_ms: int = 100):
-        self.interval   = interval_ms / 1000.0
-        self._readings  : list[float] = []
-        self._thread    : Optional[threading.Thread] = None
-        self._stop      = threading.Event()
-        self._available = self._check()
+        self.interval = interval_ms / 1000.0
+        self._readings: list[float] = []
+        self._thread: Optional[threading.Thread] = None
+        self._stop = threading.Event()
+        self._nvml_handle, self._pynvml = _nvml_init_handle()
 
-    def _check(self) -> bool:
-        try:
-            subprocess.run(
-                ["tegrastats", "--interval", "100", "--stop"],
-                capture_output=True, timeout=2
-            )
-            return True
-        except (FileNotFoundError, subprocess.TimeoutExpired):
-            return False
+        if _has_tegrastats():
+            self._backend = "tegrastats"
+            self._source = "tegrastats_board"
+        elif _smi_gpu_power_w() > 0.0:
+            self._backend = "nvidia-smi"
+            self._source = "nvidia-smi_gpu"
+        elif self._nvml_handle is not None:
+            self._backend = "nvml"
+            self._source = "nvml_gpu"
+        else:
+            self._backend = "none"
+            self._source = "unavailable"
 
-    def _parse_power(self, line: str) -> Optional[float]:
-        """
-        tegrastats output contains fields like VDD_CPU_CV 1234mW/5678mW
-        Sum all mW fields for total board power.
-        """
-        total = 0.0
-        found = False
-        for m in re.finditer(r"(\d+)mW/\d+mW", line):
-            total += float(m.group(1))
-            found  = True
-        return total if found else None
-
-    def _poll(self):
+    def _poll_tegrastats(self):
         proc = subprocess.Popen(
             ["tegrastats", "--interval", str(int(self.interval * 1000))],
-            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
         )
         try:
             for line in proc.stdout:
                 if self._stop.is_set():
                     break
-                w = self._parse_power(line.strip())
-                if w is not None:
-                    self._readings.append(w)
+                mw = _parse_tegrastats_total_power_mw(line)
+                if mw > 0:
+                    self._readings.append(mw)
         finally:
             proc.terminate()
             proc.wait()
 
+    def _poll_smi(self):
+        while not self._stop.is_set():
+            w = _smi_gpu_power_w()
+            if w > 0:
+                self._readings.append(w * 1000.0)
+            time.sleep(self.interval)
+
+    def _poll_nvml(self):
+        while not self._stop.is_set():
+            mw = _nvml_gpu_power_mw(self._nvml_handle, self._pynvml)
+            if mw > 0:
+                self._readings.append(mw)
+            time.sleep(self.interval)
+
     def start(self):
         self._readings.clear()
         self._stop.clear()
-        if self._available:
-            self._thread = threading.Thread(target=self._poll, daemon=True)
+        if self._backend != "none":
+            target = self._poll_tegrastats
+            if self._backend == "nvidia-smi":
+                target = self._poll_smi
+            elif self._backend == "nvml":
+                target = self._poll_nvml
+            self._thread = threading.Thread(target=target, daemon=True)
             self._thread.start()
 
-    def stop(self) -> Optional[float]:
-        """Returns mean power in Watts (mW → W), or None."""
+    def stop(self) -> tuple[Optional[float], str]:
+        """Returns (mean_power_watts, source)."""
         self._stop.set()
         if self._thread:
             self._thread.join(timeout=3)
         if not self._readings:
-            return None
-        return float(np.mean(self._readings)) / 1000.0   # mW → W
+            return None, self._source
+        return float(np.mean(self._readings)) / 1000.0, self._source
 
     @property
     def available(self):
-        return self._available
+        return self._backend != "none"
+
+    @property
+    def source(self):
+        return self._source
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -332,7 +499,8 @@ class PowerMonitor:
 # ══════════════════════════════════════════════════════════════════════════════
 def gpu_peak_mb() -> float:
     torch.cuda.reset_peak_memory_stats()
-    return 0.0   # call reset before inference
+    return 0.0  # call reset before inference
+
 
 def gpu_current_peak_mb() -> float:
     return torch.cuda.max_memory_allocated() / 1024**2
@@ -342,6 +510,7 @@ def gpu_current_peak_mb() -> float:
 # 5. JSON PARSING
 # ══════════════════════════════════════════════════════════════════════════════
 _RESP_RE = re.compile(r"\[RESPONSE\](.*?)\[\\*RESPONSE\]", re.DOTALL)
+
 
 def extract_json(raw: str) -> Optional[dict]:
     m = _RESP_RE.search(raw)
@@ -367,23 +536,84 @@ def clean_response(obj):
 # 6. ACCURACY METRICS
 # ══════════════════════════════════════════════════════════════════════════════
 def action_from_result(result: Optional[dict]) -> str:
+    """
+    Returns predicted tool/function identifier.
+
+    Preferred schema:
+      {"tool_calls": [{"name": "HassTurnOn", "input": {...}}]}
+    Legacy fallback:
+      {"actions": [{"action": "light.turn_on", ...}]}
+    """
     if result is None:
         return "__invalid__"
     if "error" in result:
         return "error"
+    tool_calls = result.get("tool_calls", [])
+    if tool_calls:
+        return tool_calls[0].get("name", "__no_tool_name_field__")
+
     actions = result.get("actions", [])
-    if not actions:
-        return "__no_actions__"
-    return actions[0].get("action", "__no_action_field__")
+    if actions:
+        return actions[0].get("action", "__no_action_field__")
+
+    return "__no_tool_calls__"
+
 
 def action_from_expected(row: dict) -> str:
     resp = row.get("response", {})
     if "error" in resp:
         return "error"
+    tool_calls = resp.get("tool_calls", [])
+    if tool_calls:
+        return tool_calls[0].get("name", "__no_tool_name_field__")
+
     actions = resp.get("actions", [])
-    if not actions:
-        return "__no_actions__"
-    return actions[0].get("action", "__no_action_field__")
+    if actions:
+        return actions[0].get("action", "__no_action_field__")
+
+    return "__no_tool_calls__"
+
+
+def expected_tool_input(row: dict) -> dict:
+    resp = row.get("response", {})
+    tool_calls = resp.get("tool_calls", [])
+    if tool_calls:
+        tool_input = tool_calls[0].get("input", {})
+        return tool_input if isinstance(tool_input, dict) else {}
+    return {}
+
+
+def tool_call_match(result: Optional[dict], row: dict) -> bool:
+    exp_tool = action_from_expected(row)
+    exp_input = expected_tool_input(row)
+
+    if exp_tool == "error":
+        return isinstance(result, dict) and ("error" in result)
+
+    if result is None:
+        return False
+
+    tool_calls = result.get("tool_calls", [])
+    if tool_calls:
+        got_tool = tool_calls[0].get("name", "__no_tool_name_field__")
+        if got_tool != exp_tool:
+            return False
+        got_input = tool_calls[0].get("input", {})
+        if not isinstance(got_input, dict):
+            got_input = {}
+        for key, expected_val in exp_input.items():
+            if key not in got_input:
+                return False
+            if expected_val is not None and got_input[key] != expected_val:
+                return False
+        return True
+
+    actions = result.get("actions", [])
+    if actions and not exp_input:
+        return actions[0].get("action", "__no_action_field__") == exp_tool
+
+    return False
+
 
 def exact_json_match(result: Optional[dict], row: dict) -> bool:
     if result is None:
@@ -391,10 +621,12 @@ def exact_json_match(result: Optional[dict], row: dict) -> bool:
     expected = clean_response(row.get("response", {}))
     return result == expected
 
+
 def fuzzy_scores(pred: str, ref: str):
     if not HAS_FUZZ:
         return None, None
     return fuzz.ratio(pred, ref) / 100.0, fuzz.partial_ratio(pred, ref) / 100.0
+
 
 def levenshtein_norm(pred: str, ref: str) -> Optional[float]:
     if not HAS_LEV:
@@ -402,6 +634,7 @@ def levenshtein_norm(pred: str, ref: str) -> Optional[float]:
     dist = lev.distance(pred, ref)
     max_len = max(len(pred), len(ref), 1)
     return 1.0 - dist / max_len
+
 
 def bleu_score(pred: str, ref: str) -> Optional[float]:
     if not HAS_BLEU:
@@ -420,71 +653,84 @@ def build_prompt(query: str) -> str:
         f"<start_of_turn>model\n"
     )
 
+
 @dataclass
 class SampleResult:
-    query:          str
-    raw:            str
-    result_json:    Optional[dict]
-    expected_json:  dict
-    ttft_ms:        float
-    total_ms:       float
+    query: str
+    raw: str
+    result_json: Optional[dict]
+    expected_json: dict
+    ttft_ms: float
+    total_ms: float
     n_input_tokens: int
-    n_new_tokens:   int
-    gpu_peak_mb:    float
-    power_w:        Optional[float]   # mean board power during inference
-    action_ok:      bool
-    exact_match:    bool
-    valid_json:     bool
-    fuzz_ratio:     Optional[float]
-    fuzz_partial:   Optional[float]
-    lev_norm:       Optional[float]
-    bleu:           Optional[float]
+    n_new_tokens: int
+    gpu_peak_mb: float
+    power_w: Optional[float]  # mean board power during inference
+    power_source: str
+    action_ok: bool
+    exact_match: bool
+    valid_json: bool
+    fuzz_ratio: Optional[float]
+    fuzz_partial: Optional[float]
+    lev_norm: Optional[float]
+    bleu: Optional[float]
 
 
-def run_sample(engine, tokenizer, row: dict,
-               power_monitor: PowerMonitor) -> SampleResult:
-    query  = row["query"]
+def run_sample(
+    engine, tokenizer, row: dict, power_monitor: PowerMonitor
+) -> SampleResult:
+    query = row["query"]
     prompt = build_prompt(query)
 
-    inputs     = tokenizer(prompt, return_tensors="pt", add_special_tokens=True)
-    input_ids  = inputs["input_ids"]
-    n_input    = input_ids.shape[1]
+    inputs = tokenizer(prompt, return_tensors="pt", add_special_tokens=True)
+    input_ids = inputs["input_ids"]
+    n_input = input_ids.shape[1]
 
     torch.cuda.reset_peak_memory_stats()
     power_monitor.start()
 
     output, ttft_ms, total_ms, n_new = engine.generate_timed(input_ids)
 
-    power_w  = power_monitor.stop()
-    peak_mb  = gpu_current_peak_mb()
+    power_w, power_source = power_monitor.stop()
+    peak_mb = gpu_current_peak_mb()
 
     new_toks = output[0][n_input:]
-    raw      = tokenizer.decode(new_toks, skip_special_tokens=True).strip()
+    raw = tokenizer.decode(new_toks, skip_special_tokens=True).strip()
 
-    result   = extract_json(raw)
+    result = extract_json(raw)
     expected = clean_response(row.get("response", {}))
 
     # Accuracy
-    pred_action = action_from_result(result)
-    exp_action  = action_from_expected(row)
-    action_ok   = (pred_action == exp_action)
-    exact       = exact_json_match(result, row)
-    valid       = result is not None
+    action_ok = tool_call_match(result, row)
+    exact = exact_json_match(result, row)
+    valid = result is not None
 
     pred_str = json.dumps(result) if result else raw
-    ref_str  = json.dumps(expected)
+    ref_str = json.dumps(expected)
 
-    fr, fp  = fuzzy_scores(pred_str, ref_str)
-    ln      = levenshtein_norm(pred_str, ref_str)
-    bl      = bleu_score(pred_str, ref_str)
+    fr, fp = fuzzy_scores(pred_str, ref_str)
+    ln = levenshtein_norm(pred_str, ref_str)
+    bl = bleu_score(pred_str, ref_str)
 
     return SampleResult(
-        query=query, raw=raw, result_json=result, expected_json=expected,
-        ttft_ms=ttft_ms, total_ms=total_ms,
-        n_input_tokens=n_input, n_new_tokens=n_new,
-        gpu_peak_mb=peak_mb, power_w=power_w,
-        action_ok=action_ok, exact_match=exact, valid_json=valid,
-        fuzz_ratio=fr, fuzz_partial=fp, lev_norm=ln, bleu=bl,
+        query=query,
+        raw=raw,
+        result_json=result,
+        expected_json=expected,
+        ttft_ms=ttft_ms,
+        total_ms=total_ms,
+        n_input_tokens=n_input,
+        n_new_tokens=n_new,
+        gpu_peak_mb=peak_mb,
+        power_w=power_w,
+        power_source=power_source,
+        action_ok=action_ok,
+        exact_match=exact,
+        valid_json=valid,
+        fuzz_ratio=fr,
+        fuzz_partial=fp,
+        lev_norm=ln,
+        bleu=bl,
     )
 
 
@@ -493,58 +739,61 @@ def run_sample(engine, tokenizer, row: dict,
 # ══════════════════════════════════════════════════════════════════════════════
 @dataclass
 class BenchStats:
-    label:         str
-    n:             int
+    label: str
+    n: int
     # Timing
-    ttft_mean:     float
-    total_mean:    float
-    tokens_per_s:  float
+    ttft_mean: float
+    total_mean: float
+    tokens_per_s: float
     input_tok_per_s: float
     # Energy
     energy_per_sample_j: Optional[float]
-    avg_power_w:         Optional[float]
-    joules_per_token:    Optional[float]
+    avg_power_w: Optional[float]
+    joules_per_token: Optional[float]
+    power_source: str
     # Memory
-    gpu_mean_mb:   float
-    gpu_max_mb:    float
+    gpu_mean_mb: float
+    gpu_max_mb: float
     # Accuracy
-    action_acc:    float
-    exact_match:   float
-    valid_json:    float
-    fuzz_ratio:    Optional[float]
-    fuzz_partial:  Optional[float]
-    lev_norm:      Optional[float]
-    bleu:          Optional[float]
+    tool_acc: float
+    exact_match: float
+    valid_json: float
+    fuzz_ratio: Optional[float]
+    fuzz_partial: Optional[float]
+    lev_norm: Optional[float]
+    bleu: Optional[float]
 
 
 def aggregate(label: str, results: list[SampleResult]) -> BenchStats:
     n = len(results)
 
-    ttfts   = [r.ttft_ms    for r in results]
-    totals  = [r.total_ms   for r in results]
-    n_new   = [r.n_new_tokens for r in results]
-    n_in    = [r.n_input_tokens for r in results]
+    ttfts = [r.ttft_ms for r in results]
+    totals = [r.total_ms for r in results]
+    n_new = [r.n_new_tokens for r in results]
+    n_in = [r.n_input_tokens for r in results]
     gpu_mbs = [r.gpu_peak_mb for r in results]
-    powers  = [r.power_w for r in results if r.power_w is not None]
+    powers = [r.power_w for r in results if r.power_w is not None]
+    srcs = [r.power_source for r in results if r.power_source]
 
-    avg_total  = float(np.mean(totals))
-    avg_n_new  = float(np.mean(n_new))
-    avg_n_in   = float(np.mean(n_in))
-    tps        = avg_n_new / (avg_total / 1000.0) if avg_total > 0 else 0
-    in_tps     = avg_n_in  / (avg_total / 1000.0) if avg_total > 0 else 0
+    avg_total = float(np.mean(totals))
+    avg_n_new = float(np.mean(n_new))
+    avg_n_in = float(np.mean(n_in))
+    tps = avg_n_new / (avg_total / 1000.0) if avg_total > 0 else 0
+    in_tps = avg_n_in / (avg_total / 1000.0) if avg_total > 0 else 0
 
-    has_power       = len(powers) > 0
-    avg_power       = float(np.mean(powers)) if has_power else None
-    energy_per_s    = (avg_power * avg_total / 1000.0) if avg_power else None
-    j_per_tok       = (energy_per_s / avg_n_new) if (energy_per_s and avg_n_new > 0) else None
+    has_power = len(powers) > 0
+    avg_power = float(np.mean(powers)) if has_power else None
+    energy_per_s = (avg_power * avg_total / 1000.0) if avg_power else None
+    j_per_tok = (energy_per_s / avg_n_new) if (energy_per_s and avg_n_new > 0) else None
 
-    fr_vals  = [r.fuzz_ratio   for r in results if r.fuzz_ratio   is not None]
-    fp_vals  = [r.fuzz_partial for r in results if r.fuzz_partial is not None]
-    ln_vals  = [r.lev_norm     for r in results if r.lev_norm     is not None]
-    bl_vals  = [r.bleu         for r in results if r.bleu         is not None]
+    fr_vals = [r.fuzz_ratio for r in results if r.fuzz_ratio is not None]
+    fp_vals = [r.fuzz_partial for r in results if r.fuzz_partial is not None]
+    ln_vals = [r.lev_norm for r in results if r.lev_norm is not None]
+    bl_vals = [r.bleu for r in results if r.bleu is not None]
 
     return BenchStats(
-        label=label, n=n,
+        label=label,
+        n=n,
         ttft_mean=float(np.mean(ttfts)),
         total_mean=avg_total,
         tokens_per_s=tps,
@@ -552,15 +801,16 @@ def aggregate(label: str, results: list[SampleResult]) -> BenchStats:
         energy_per_sample_j=energy_per_s,
         avg_power_w=avg_power,
         joules_per_token=j_per_tok,
+        power_source=(srcs[0] if srcs else "unavailable"),
         gpu_mean_mb=float(np.mean(gpu_mbs)),
         gpu_max_mb=float(np.max(gpu_mbs)),
-        action_acc=float(np.mean([r.action_ok   for r in results])) * 100,
+        tool_acc=float(np.mean([r.action_ok for r in results])) * 100,
         exact_match=float(np.mean([r.exact_match for r in results])) * 100,
-        valid_json=float(np.mean([r.valid_json   for r in results])) * 100,
-        fuzz_ratio   = float(np.mean(fr_vals)) * 100 if fr_vals else None,
-        fuzz_partial = float(np.mean(fp_vals)) * 100 if fp_vals else None,
-        lev_norm     = float(np.mean(ln_vals))        if ln_vals else None,
-        bleu         = float(np.mean(bl_vals))        if bl_vals else None,
+        valid_json=float(np.mean([r.valid_json for r in results])) * 100,
+        fuzz_ratio=float(np.mean(fr_vals)) * 100 if fr_vals else None,
+        fuzz_partial=float(np.mean(fp_vals)) * 100 if fp_vals else None,
+        lev_norm=float(np.mean(ln_vals)) if ln_vals else None,
+        bleu=float(np.mean(bl_vals)) if bl_vals else None,
     )
 
 
@@ -572,12 +822,13 @@ def _fmt(val, fmt: str = ".2f", na: str = "N/A") -> str:
         return na
     return format(val, fmt)
 
+
 def print_comparison(stats_list: list[BenchStats]):
-    labels   = [s.label for s in stats_list]
-    col_w    = max(24, max(len(l) for l in labels) + 2)
-    row_w    = 30
-    total_w  = row_w + col_w * len(labels)
-    div      = "─" * total_w
+    labels = [s.label for s in stats_list]
+    col_w = max(24, max(len(l) for l in labels) + 2)
+    row_w = 30
+    total_w = row_w + col_w * len(labels)
+    div = "─" * total_w
 
     def header():
         h = " " * row_w
@@ -599,40 +850,70 @@ def print_comparison(stats_list: list[BenchStats]):
     print(div)
 
     print("  ── Timing " + "─" * (total_w - 12))
-    row("TTFT (ms)",           [s.ttft_mean          for s in stats_list], ".2f")
-    row("Total infer (ms)",    [s.total_mean          for s in stats_list], ".2f")
-    row("Output tokens/s",     [s.tokens_per_s        for s in stats_list], ".1f")
-    row("Input tokens/s",      [s.input_tok_per_s     for s in stats_list], ".1f")
+    row("TTFT (ms)", [s.ttft_mean for s in stats_list], ".2f")
+    row("Total infer (ms)", [s.total_mean for s in stats_list], ".2f")
+    row("Output tokens/s", [s.tokens_per_s for s in stats_list], ".1f")
+    row("Input tokens/s", [s.input_tok_per_s for s in stats_list], ".1f")
 
     print("  ── Energy " + "─" * (total_w - 12))
-    row("Energy/sample J",     [s.energy_per_sample_j for s in stats_list], ".4f")
-    row("Avg board power W",   [s.avg_power_w         for s in stats_list], ".3f")
-    row("Joules/token",        [s.joules_per_token    for s in stats_list], ".6f")
+    row("Energy/sample J", [s.energy_per_sample_j for s in stats_list], ".4f")
+    row("Avg board power W", [s.avg_power_w for s in stats_list], ".3f")
+    row("Joules/token", [s.joules_per_token for s in stats_list], ".6f")
+    print(
+        f"  {'':<{row_w - 2}}source: {stats_list[0].power_source if stats_list else 'n/a'}"
+    )
 
     print("  ── Memory " + "─" * (total_w - 12))
-    row("GPU peak MB (mean)",  [s.gpu_mean_mb         for s in stats_list], ".1f")
-    row("GPU peak MB (max)",   [s.gpu_max_mb          for s in stats_list], ".1f")
+    row("GPU peak MB (mean)", [s.gpu_mean_mb for s in stats_list], ".1f")
+    row("GPU peak MB (max)", [s.gpu_max_mb for s in stats_list], ".1f")
 
     print("  ── Accuracy (higher = better) " + "─" * (total_w - 32))
-    row("Action acc (%)",      [s.action_acc          for s in stats_list], ".2f")
-    row("Exact JSON match (%)",[s.exact_match         for s in stats_list], ".2f")
-    row("Valid JSON (%)",      [s.valid_json          for s in stats_list], ".2f")
-    row("FuzzyWuzzy ratio",    [s.fuzz_ratio          for s in stats_list], ".2f")
-    row("FuzzyWuzzy partial",  [s.fuzz_partial        for s in stats_list], ".2f")
-    row("Levenshtein (norm)",  [s.lev_norm            for s in stats_list], ".4f")
-    row("BLEU",                [s.bleu                for s in stats_list], ".4f")
+    row("Tool+input acc (%)", [s.tool_acc for s in stats_list], ".2f")
+    row("Exact JSON match (%)", [s.exact_match for s in stats_list], ".2f")
+    row("Valid JSON (%)", [s.valid_json for s in stats_list], ".2f")
+    row("FuzzyWuzzy ratio", [s.fuzz_ratio for s in stats_list], ".2f")
+    row("FuzzyWuzzy partial", [s.fuzz_partial for s in stats_list], ".2f")
+    row("Levenshtein (norm)", [s.lev_norm for s in stats_list], ".4f")
+    row("BLEU", [s.bleu for s in stats_list], ".4f")
 
     print(div)
     print()
 
 
+def _tool_input_diff(expected_json: dict, result_json: Optional[dict]) -> str:
+    exp_tc = expected_json.get("tool_calls", []) if isinstance(expected_json, dict) else []
+    exp_input = exp_tc[0].get("input", {}) if exp_tc else {}
+    if not isinstance(exp_input, dict):
+        exp_input = {}
+
+    res = result_json if isinstance(result_json, dict) else {}
+    got_tc = res.get("tool_calls", [])
+    got_input = got_tc[0].get("input", {}) if got_tc else {}
+    if not isinstance(got_input, dict):
+        got_input = {}
+
+    issues = []
+    for key, expected_val in exp_input.items():
+        if key not in got_input:
+            issues.append(f"missing input.{key}")
+        elif expected_val is not None and got_input[key] != expected_val:
+            issues.append(f"input.{key}: expected={expected_val} got={got_input[key]}")
+
+    if issues:
+        return "; ".join(issues[:3])
+    return "none"
+
+
 def print_failures(results: list[SampleResult], n: int = 10):
     bad = [r for r in results if not r.action_ok]
-    print(f"\n── Top {min(n, len(bad))} failures (action mismatch) ──")
+    print(f"\n── Top {min(n, len(bad))} failures (tool/input mismatch) ──")
     for r in bad[:n]:
         exp_a = action_from_expected({"response": r.expected_json})
+        got_a = action_from_result(r.result_json)
+        reason = "tool name mismatch" if exp_a != got_a else f"input mismatch ({_tool_input_diff(r.expected_json, r.result_json)})"
         print(f"  Q  : {r.query}")
-        print(f"  Exp: {exp_a}  |  Got: {action_from_result(r.result_json)}")
+        print(f"  Exp: {exp_a}  |  Got: {got_a}")
+        print(f"  Why: {reason}")
         print(f"  Raw: {r.raw[:120]}")
         print()
 
@@ -640,10 +921,13 @@ def print_failures(results: list[SampleResult], n: int = 10):
 # ══════════════════════════════════════════════════════════════════════════════
 # 10. MAIN
 # ══════════════════════════════════════════════════════════════════════════════
-def bench_engine(engine_path: str, tokenizer,
-                 val_rows: list[dict],
-                 power_monitor: PowerMonitor,
-                 label: str) -> tuple[BenchStats, list[SampleResult]]:
+def bench_engine(
+    engine_path: str,
+    tokenizer,
+    val_rows: list[dict],
+    power_monitor: PowerMonitor,
+    label: str,
+) -> tuple[BenchStats, list[SampleResult]]:
 
     engine = GemmaEngine(engine_path, tokenizer)
 
@@ -661,9 +945,41 @@ def bench_engine(engine_path: str, tokenizer,
         r = run_sample(engine, tokenizer, row, power_monitor)
         results.append(r)
         if (i + 1) % 10 == 0 or (i + 1) == n:
-            ok   = sum(x.action_ok for x in results)
-            avg  = np.mean([x.total_ms for x in results])
-            print(f"  [{i+1:4d}/{n}]  action_acc={ok}/{i+1}  avg_ms={avg:.1f}")
+            ok = sum(x.action_ok for x in results)
+            avg = np.mean([x.total_ms for x in results])
+            print(f"  [{i+1:4d}/{n}]  tool_input_acc={ok}/{i+1}  avg_ms={avg:.1f}")
+
+    stats = aggregate(label, results)
+    return stats, results
+
+
+def bench_hf_model(
+    model_name_or_path: str,
+    tokenizer,
+    val_rows: list[dict],
+    power_monitor: PowerMonitor,
+    label: str,
+) -> tuple[BenchStats, list[SampleResult]]:
+    """Benchmark a native HuggingFace model (no TRT)."""
+    engine = HFGemmaEngine(model_name_or_path, tokenizer)
+
+    # Warmup — 3 passes, not measured
+    print("Warming up HF model...")
+    dummy = tokenizer("warmup", return_tensors="pt")
+    for _ in range(3):
+        engine.generate_timed(dummy["input_ids"], max_new_tokens=8)
+    print("Ready.\n")
+
+    results: list[SampleResult] = []
+    n = len(val_rows)
+
+    for i, row in enumerate(val_rows):
+        r = run_sample(engine, tokenizer, row, power_monitor)
+        results.append(r)
+        if (i + 1) % 10 == 0 or (i + 1) == n:
+            ok = sum(x.action_ok for x in results)
+            avg = np.mean([x.total_ms for x in results])
+            print(f"  [{i+1:4d}/{n}]  tool_input_acc={ok}/{i+1}  avg_ms={avg:.1f}")
 
     stats = aggregate(label, results)
     return stats, results
@@ -671,19 +987,45 @@ def bench_engine(engine_path: str, tokenizer,
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--engines",    nargs="+", default=[ENGINE_PATH],
-                    help="One or more TRT engine paths (one column per engine)")
-    ap.add_argument("--labels",     nargs="+", default=None,
-                    help="Display labels for each engine (default: filename)")
-    ap.add_argument("--tokenizer",  default=MODEL_DIR)
-    ap.add_argument("--dataset",    default=DATASET_FILE)
-    ap.add_argument("--n",          type=int, default=None,
-                    help="Cap val set at N samples")
-    ap.add_argument("--no-energy",  action="store_true",
-                    help="Skip power / energy measurement")
-    ap.add_argument("--failures",   type=int, default=10,
-                    help="Print top-N action-mismatch failures (0 = off)")
+    ap.add_argument(
+        "--engines",
+        nargs="+",
+        default=[ENGINE_PATH],
+        help="One or more TRT engine paths (one column per engine)",
+    )
+    ap.add_argument(
+        "--labels",
+        nargs="+",
+        default=None,
+        help="Display labels for each engine (default: filename)",
+    )
+    ap.add_argument(
+        "--hf",
+        action="store_true",
+        default=True,
+        help="Also benchmark the HF model from MODEL_REPO (default: on)",
+    )
+    ap.add_argument("--no-hf", action="store_true", help="Skip HF model benchmark")
+    ap.add_argument(
+        "--hf-model",
+        default=MODEL_DIR,
+        help=f"HF model name/path to benchmark (default: {MODEL_DIR})",
+    )
+    ap.add_argument("--tokenizer", default=MODEL_DIR)
+    ap.add_argument("--dataset", default=DATASET_FILE)
+    ap.add_argument("--n", type=int, default=None, help="Cap val set at N samples")
+    ap.add_argument(
+        "--no-energy", action="store_true", help="Skip power / energy measurement"
+    )
+    ap.add_argument(
+        "--failures",
+        type=int,
+        default=10,
+        help="Print top-N action-mismatch failures (0 = off)",
+    )
     args = ap.parse_args()
+
+    run_hf = args.hf and not args.no_hf
 
     labels = args.labels or [os.path.basename(e) for e in args.engines]
     if len(labels) != len(args.engines):
@@ -706,15 +1048,25 @@ def main():
         print("⚠  Power monitoring unavailable — energy columns will show N/A")
 
     # Run benchmark for each engine
-    all_stats   : list[BenchStats]        = []
-    all_results : list[list[SampleResult]] = []
+    all_stats: list[BenchStats] = []
+    all_results: list[list[SampleResult]] = []
 
     for engine_path, label in zip(args.engines, labels):
         print(f"\n{'='*60}")
         print(f"  Engine: {engine_path}  ({label})")
         print(f"{'='*60}")
-        stats, results = bench_engine(
-            engine_path, tokenizer, val_rows, monitor, label
+        stats, results = bench_engine(engine_path, tokenizer, val_rows, monitor, label)
+        all_stats.append(stats)
+        all_results.append(results)
+
+    # Run HF model benchmark
+    if run_hf:
+        hf_label = f"HF ({os.path.basename(args.hf_model)})"
+        print(f"\n{'='*60}")
+        print(f"  HF Model: {args.hf_model}  ({hf_label})")
+        print(f"{'='*60}")
+        stats, results = bench_hf_model(
+            args.hf_model, tokenizer, val_rows, monitor, hf_label
         )
         all_stats.append(stats)
         all_results.append(results)
@@ -729,11 +1081,9 @@ def main():
     # Save JSON summary
     summary_path = "bench_results.json"
     import dataclasses
+
     with open(summary_path, "w") as f:
-        json.dump(
-            [dataclasses.asdict(s) for s in all_stats],
-            f, indent=2, default=str
-        )
+        json.dump([dataclasses.asdict(s) for s in all_stats], f, indent=2, default=str)
     print(f"Results saved → {summary_path}")
 
 
