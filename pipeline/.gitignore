@@ -2,3 +2,4 @@
 *.venv
 captures/*
 .DS_Store
+*__pycache__/
