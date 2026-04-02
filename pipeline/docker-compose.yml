@@ -42,5 +42,18 @@ services:
     extra_hosts:
       - "host.docker.internal:host-gateway"
 
+  listener:
+    build:
+      context: ./listener
+      dockerfile: Dockerfile
+    container_name: listener
+    restart: unless-stopped
+    ports:
+      - "8001:8001"
+    environment:
+      - LISTENER_AGENT_URL=http://agent:8000
+    depends_on:
+      - agent
+
 volumes:
   ha_config:

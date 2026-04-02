@@ -1,0 +1,20 @@
+[project]
+name = "ha-listener"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = [
+    "openwakeword",
+    "silero-vad",
+    "openai-whisper",
+    "torch",
+    "numpy",
+    "fastapi",
+    "uvicorn[standard]",
+    "websockets",
+    "httpx",
+    "pydantic-settings",
+    "soundfile",
+]
+
+[tool.uv]
+extra-index-url = ["https://download.pytorch.org/whl/cpu"]
