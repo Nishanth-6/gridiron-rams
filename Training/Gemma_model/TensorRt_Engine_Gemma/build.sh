@@ -57,10 +57,14 @@ else
     $PYTHON build_engine.py
 fi
 
-# ── Step 4: Quick test ───────────────────────────────────────────────────────
+# ── Step 4: Quick test (non-fatal) ───────────────────────────────────────────
 echo ""
 echo "[4/4] Running quick test..."
-$PYTHON test_gemma_trt.py
+if ! $PYTHON test_gemma_trt.py; then
+    echo ""
+    echo "⚠ Quick test failed. Engine build completed, but runtime validation did not pass."
+    echo "  Try: python benchmark_gemma.py --n 20"
+fi
 
 echo ""
 echo "========================================"

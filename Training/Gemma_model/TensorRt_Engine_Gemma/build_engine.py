@@ -60,6 +60,107 @@ def load_meta(onnx_path: str) -> dict | None:
     return meta
 
 
+def patch_dynamic_rotary_reshape(onnx_model) -> tuple[object, int]:
+    """
+    Patch only the shape constants that feed Gemma rotary reshape nodes.
+
+    We intentionally scope this to /model/model/Reshape and
+    /model/model/Reshape_1 to avoid mutating unrelated [N,1] constants.
+    """
+    target_reshapes = {"/model/model/Reshape", "/model/model/Reshape_1"}
+    target_inputs = set()
+
+    for node in onnx_model.graph.node:
+        if node.op_type == "Reshape" and node.name in target_reshapes and len(node.input) >= 2:
+            target_inputs.add(node.input[1])
+
+    if not target_inputs:
+        return onnx_model, 0
+
+    changed = 0
+
+    # Patch Constant nodes that produce target reshape-shape tensors.
+    for node in onnx_model.graph.node:
+        if node.op_type != "Constant":
+            continue
+        if not node.output or node.output[0] not in target_inputs:
+            continue
+        for attr in node.attribute:
+            if attr.name != "value":
+                continue
+            arr = numpy_helper.to_array(attr.t)
+            if arr.shape == (2,) and int(arr[1]) == 1 and int(arr[0]) > 0:
+                attr.t.CopyFrom(
+                    numpy_helper.from_array(np.array([-1, 1], dtype=np.int64), name=attr.t.name)
+                )
+                changed += 1
+
+    # Patch initializer-based shapes too (some exports materialize shape as initializer).
+    for init in onnx_model.graph.initializer:
+        if init.name not in target_inputs:
+            continue
+        arr = numpy_helper.to_array(init)
+        if arr.shape == (2,) and int(arr[1]) == 1 and int(arr[0]) > 0:
+            init.CopyFrom(numpy_helper.from_array(np.array([-1, 1], dtype=np.int64), name=init.name))
+            changed += 1
+
+
+    # Patch traced boolean mask constant feeding /model/model/And from [N,1] to [1,1].
+    # This removes fixed trace-length broadcast constraints during prefill.
+    and_shape_input = None
+    for node in onnx_model.graph.node:
+        if node.op_type == "And" and node.name == "/model/model/And" and len(node.input) >= 1:
+            and_shape_input = node.input[0]
+            break
+
+    if and_shape_input is not None:
+        for node in onnx_model.graph.node:
+            if node.op_type != "Constant":
+                continue
+            if not node.output or node.output[0] != and_shape_input:
+                continue
+            for attr in node.attribute:
+                if attr.name != "value":
+                    continue
+                arr = numpy_helper.to_array(attr.t)
+                if arr.dtype == np.bool_ and arr.ndim == 2 and arr.shape[1] == 1 and arr.shape[0] > 1 and bool(arr.all()):
+                    attr.t.CopyFrom(
+                        numpy_helper.from_array(np.array([[True]], dtype=np.bool_), name=attr.t.name)
+                    )
+                    changed += 1
+
+
+    # Patch traced Expand shape templates [1,N,512] and [1,1,N,512] to broadcast-safe forms.
+    for node in onnx_model.graph.node:
+        if node.op_type != "Constant":
+            continue
+        for attr in node.attribute:
+            if attr.name != "value":
+                continue
+            arr = numpy_helper.to_array(attr.t)
+            if arr.dtype == np.int64 and arr.shape == (3,) and int(arr[0]) == 1 and (int(arr[1]) > 1 or int(arr[2]) > 1):
+                attr.t.CopyFrom(
+                    numpy_helper.from_array(np.array([1, 1, 1], dtype=np.int64), name=attr.t.name)
+                )
+                changed += 1
+            elif arr.dtype == np.int64 and arr.shape == (4,) and int(arr[0]) == 1 and int(arr[1]) == 1 and (int(arr[2]) > 1 or int(arr[3]) > 1):
+                attr.t.CopyFrom(
+                    numpy_helper.from_array(np.array([1, 1, 1, 1], dtype=np.int64), name=attr.t.name)
+                )
+                changed += 1
+
+    for init in onnx_model.graph.initializer:
+        arr = numpy_helper.to_array(init)
+        if arr.dtype == np.int64 and arr.shape == (3,) and int(arr[0]) == 1 and (int(arr[1]) > 1 or int(arr[2]) > 1):
+            init.CopyFrom(numpy_helper.from_array(np.array([1, 1, 1], dtype=np.int64), name=init.name))
+            changed += 1
+        elif arr.dtype == np.int64 and arr.shape == (4,) and int(arr[0]) == 1 and int(arr[1]) == 1 and (int(arr[2]) > 1 or int(arr[3]) > 1):
+            init.CopyFrom(numpy_helper.from_array(np.array([1, 1, 1, 1], dtype=np.int64), name=init.name))
+            changed += 1
+
+    return onnx_model, changed
+
+
 # ── 2. Fold embed_scale ───────────────────────────────────────────────────────
 def fold_embed_scale(onnx_model):
     """
@@ -195,23 +296,24 @@ def _kv_shape_str(name: str, batch: int, num_kv_heads: int,
                   past_seq: int, head_dim: int) -> str:
     return f"{name}:{batch}x{num_kv_heads}x{past_seq}x{head_dim}"
 
-def build_shape_profiles(meta: dict, max_input: int, opt_input: int) -> dict[str, str]:
+def build_shape_profiles(
+    meta: dict,
+    max_input: int,
+    opt_input: int,
+    allow_unclamped_trace: bool = False,
+) -> dict[str, str]:
     """
     Build --minShapes / --optShapes / --maxShapes strings for trtexec.
 
-    Shapes:
-      input_ids      : (1, seq)
-      past_key_i     : (1, num_kv_heads, past_seq, head_dim)
-      past_value_i   : (1, num_kv_heads, past_seq, head_dim)
-
-    We use past_seq = 0 for min (first decode step),
-                   = opt_input for opt,
-                   = max_input + MAX_OUTPUT_TOKENS for max
-    (past grows by 1 each step, so max_past = max_input + max_output)
+    If export metadata contains trace_seq, clamp profile seq lengths to that
+    traced value. Some traced Gemma graphs are effectively static in sequence
+    length (despite dynamic axes annotations), and TRT will reject larger OPT/MAX
+    shapes with reshape-volume errors.
     """
     nl    = meta["num_layers"]
     kv_h  = meta["num_kv_heads"]
     h_dim = meta["head_dim"]
+    trace_seq = int(meta.get("trace_seq", 0) or 0)
 
     # We need MAX_OUTPUT_TOKENS from config but it's not always imported here
     # Use a conservative 64 as fallback
@@ -220,6 +322,22 @@ def build_shape_profiles(meta: dict, max_input: int, opt_input: int) -> dict[str
     except ImportError:
         max_out = 64
 
+    seq_opt = opt_input
+    seq_max = max_input
+    if (
+        not allow_unclamped_trace
+        and trace_seq > 0
+        and (opt_input > trace_seq or max_input > trace_seq)
+    ):
+        print(
+            f"  Note: ONNX trace_seq={trace_seq}; clamping opt/max input "
+            f"lengths from ({opt_input}, {max_input}) to ({trace_seq}, {trace_seq})"
+        )
+        seq_opt = trace_seq
+        seq_max = trace_seq
+
+    # Keep past-cache upper bound tied to configured max prompt/output lengths
+    # even when input_ids seq is clamped to trace_seq.
     max_past = max_input + max_out
 
     def profile(seq: int, past_seq: int) -> str:
@@ -230,12 +348,12 @@ def build_shape_profiles(meta: dict, max_input: int, opt_input: int) -> dict[str
         return ",".join(parts)
 
     # min: 1 input token, 0 past tokens  (first step of a new prompt)
-    # opt: opt_input tokens, opt_input past  (typical mid-decode step)
-    # max: max_input tokens, max_past tokens (longest possible sequence)
+    # opt: seq_opt tokens, seq_opt past  (typical mid-decode step)
+    # max: seq_max tokens, max_past tokens (longest possible sequence)
     return {
-        "--minShapes": profile(seq=1,         past_seq=0),
-        "--optShapes": profile(seq=opt_input, past_seq=opt_input),
-        "--maxShapes": profile(seq=max_input, past_seq=max_past),
+        "--minShapes": profile(seq=1,       past_seq=0),
+        "--optShapes": profile(seq=seq_opt, past_seq=seq_opt),
+        "--maxShapes": profile(seq=seq_max, past_seq=max_past),
     }
 
 
@@ -251,6 +369,16 @@ def build_shape_profiles_legacy(max_input: int, opt_input: int) -> dict[str, str
 # ── 5. Build TRT engine ───────────────────────────────────────────────────────
 def build_trt_engine(onnx_path: str, engine_path: str,
                      shape_profiles: dict[str, str]):
+    engine_dir = os.path.dirname(engine_path) or "."
+    os.makedirs(engine_dir, exist_ok=True)
+
+    # Fail early with a clear message if save directory is not writable.
+    if not os.access(engine_dir, os.W_OK):
+        raise RuntimeError(
+            f"Engine output directory is not writable: {engine_dir}. "
+            "Update ENGINE_PATH in config.py or fix directory permissions."
+        )
+
     cmd = [
         "trtexec",
         f"--onnx={onnx_path}",
@@ -314,6 +442,15 @@ def main():
     # ── Step 2: Fold embed_scale ───────────────────────────────────────────────
     print(f"\n[2/4] Folding embed_scale: {args.onnx}")
     model = onnx.load(args.onnx)
+
+    # If export baked a fixed traced sequence length into rotary reshapes,
+    # make those shape constants dynamic so TRT can accept variable prompt prefill.
+    model, patched_constants = patch_dynamic_rotary_reshape(model)
+    if patched_constants > 0:
+        print(f"  Patched {patched_constants} reshape constants to dynamic [-1,1]")
+    else:
+        print("  No fixed rotary reshape constants found")
+
     model = fold_embed_scale(model)
 
     # ── Step 3: Insert FP16 casts around MatMul ────────────────────────────────
@@ -327,7 +464,12 @@ def main():
     print(f"\n[4/4] Building TRT engine → {args.output}")
 
     if meta:
-        profiles = build_shape_profiles(meta, MAX_INPUT_TOKENS, OPT_INPUT_TOKENS)
+        profiles = build_shape_profiles(
+            meta,
+            MAX_INPUT_TOKENS,
+            OPT_INPUT_TOKENS,
+            allow_unclamped_trace=(patched_constants > 0),
+        )
         print(f"  Profile covers {meta['num_layers'] * 2 + 1} input tensors "
               f"(input_ids + {meta['num_layers']*2} KV cache tensors)")
     else:

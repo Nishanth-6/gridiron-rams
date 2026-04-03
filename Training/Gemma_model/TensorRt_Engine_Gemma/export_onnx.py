@@ -105,7 +105,7 @@ def read_kv_config(model) -> dict:
     return {
         "num_layers":   num_layers,
         "num_kv_heads": num_kv_heads,
-        "head_dim":     head_dim,
+        "head_dim":          head_dim,
     }
 
 
@@ -136,8 +136,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model",     default=MODEL_DIR,  help="HF model path")
     ap.add_argument("--output",    default=ONNX_PATH,  help="Output ONNX path")
-    ap.add_argument("--trace-seq", default=8, type=int,
-                    help="Sequence length used for tracing (≥2, not measured at runtime)")
+    ap.add_argument("--trace-seq", default=OPT_INPUT_TOKENS, type=int,
+                    help="Sequence length used for tracing (>=1, not measured at runtime)")
     args = ap.parse_args()
 
     # ── Load in FP32 ─────────────────────────────────────────────────────────
@@ -174,6 +174,8 @@ def main():
     # Using trace_seq ≥ 2 avoids degenerate 1-token traces that sometimes
     # miss broadcasting patterns in the attention mask.
     trace_seq  = args.trace_seq
+    if trace_seq < 1:
+        raise ValueError("--trace-seq must be >= 1")
     past_seq   = trace_seq        # non-zero so trace captures KV arithmetic
 
     input_ids  = torch.ones((1, trace_seq), dtype=torch.long, device="cuda")
@@ -218,6 +220,7 @@ def main():
         "num_layers":        num_layers,
         "num_kv_heads":      num_kv_heads,
         "head_dim":          head_dim,
+        "trace_seq":         trace_seq,
         "vocab_size":        model.config.vocab_size,
         "input_names":       input_names,
         "output_names":      output_names,

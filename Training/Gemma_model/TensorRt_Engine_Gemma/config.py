@@ -10,12 +10,12 @@ import os
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 
 # ── Model ─────────────────────────────────────────────────────────────────────
-MODEL_REPO = "GridRams/gemma-270m-ha-full-ft_new-model"
-MODEL_DIR = "/home/nbrem/hf_cache/gridiron-rams-model"
+MODEL_REPO = "GridRams/gemma-270m-ha-full-ft_new-model_new"
+MODEL_DIR = "/home/engines/GemmaModel/gridiron-rams-model_new/"
 
 # ── Paths ─────────────────────────────────────────────────────────────────────
 ONNX_PATH = os.path.join(SCRIPT_DIR, "gemma_thor.onnx")
-ENGINE_PATH = os.path.join(SCRIPT_DIR, "gemma_thor.engine")
+ENGINE_PATH = "/home/engines/GemmaEngine/gemma_thor.engine"
 
 # ── Token / sequence limits ───────────────────────────────────────────────────
 MAX_INPUT_TOKENS = 384  # maximum input sequence length (trtexec --maxShapes)
@@ -46,7 +46,7 @@ Tools:
 - HassTurnOn input: {name?, area?, floor?, domain?, device_class?}
 - HassTurnOff input: {name?, area?, floor?, domain?, device_class?}
 - HassLightSet input: {name?, area?, floor?, domain?, color?, temperature?, brightness?}
-    - brightness is 0–100
+    - brightness is 0-100
     - temperature is int >= 0
 - GetLiveContext input: {}
 

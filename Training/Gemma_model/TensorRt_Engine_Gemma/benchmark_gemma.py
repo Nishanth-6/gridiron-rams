@@ -213,13 +213,6 @@ class GemmaEngine:
         self.stream.synchronize()
         return logits, present_kv
 
-    def _check_stop(self, generated: list[int], stop_str: str = "[\\RESPONSE]") -> bool:
-        """Check if generated tokens end with the stop string."""
-        if len(generated) < 3:
-            return False
-        tail = self.tokenizer.decode(generated[-6:], skip_special_tokens=True)
-        return stop_str in tail
-
     def generate_timed(
         self, input_ids: torch.Tensor, max_new_tokens: int = MAX_OUTPUT_TOKENS_INFERENCE
     ):
@@ -248,7 +241,7 @@ class GemmaEngine:
                     ],
                     dim=1,
                 )
-                if next_tok == eos_id or self._check_stop(generated):
+                if eos_id is not None and next_tok == eos_id:
                     break
             total_ms = (time.perf_counter() - t_start) * 1000
             n_new = current.shape[1] - input_ids.shape[1]
@@ -273,7 +266,7 @@ class GemmaEngine:
             if step == 0:
                 ttft_ms = (time.perf_counter() - t_start) * 1000
             generated.append(next_tok)
-            if next_tok == eos_id or self._check_stop(generated):
+            if eos_id is not None and next_tok == eos_id:
                 break
             current_ids = torch.tensor([[next_tok]], dtype=torch.int64, device="cuda")
 
@@ -303,12 +296,6 @@ class HFGemmaEngine:
             f"✓ HF model loaded  ({sum(p.numel() for p in self.model.parameters())/1e6:.1f}M params)"
         )
 
-    def _check_stop(self, generated: list[int], stop_str: str = "[\\RESPONSE]") -> bool:
-        if len(generated) < 3:
-            return False
-        tail = self.tokenizer.decode(generated[-6:], skip_special_tokens=True)
-        return stop_str in tail
-
     def generate_timed(
         self, input_ids: torch.Tensor, max_new_tokens: int = MAX_OUTPUT_TOKENS_INFERENCE
     ):
@@ -333,7 +320,7 @@ class HFGemmaEngine:
                 if step == 0:
                     ttft_ms = (time.perf_counter() - t_start) * 1000
                 generated.append(next_tok)
-                if next_tok == eos_id or self._check_stop(generated):
+                if eos_id is not None and next_tok == eos_id:
                     break
                 current_ids = torch.tensor(
                     [[next_tok]], dtype=torch.long, device=self.model.device
