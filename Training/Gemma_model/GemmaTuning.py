@@ -46,7 +46,7 @@ MODEL_NAME = "google/gemma-3-270m-it"
 DATASET_FILE = "dataset_stream_new_model.jsonl"
 OUTPUT_DIR = "outputs_ddp"
 SAVE_DIR = "output_model"
-HF_REPO = "GridRams/gemma-270m-ha-full-ft_new-model"
+HF_REPO = "GridRams/gemma-270m-ha-full-ft_new-model_new"
 MAX_SEQ_LENGTH = 512  # prompt is now ~15 tokens, plenty of room
 TRAIN_RATIO = 0.85
 DEBUG_SUBSET = None  # set to None to train on full dataset
@@ -121,7 +121,7 @@ def make_tokenize_fn(tokenizer, max_seq_length):
         completion = f"[RESPONSE]\n{response_str}\n[\\RESPONSE]\n<end_of_turn>"
 
         user_ids = tokenizer.encode(user_turn, add_special_tokens=True)
-        completion_ids = tokenizer.encode(completion, add_special_tokens=False)
+        completion_ids = tokenizer.encode(completion, add_special_tokens=False) + [tokenizer.eos_token_id]
         input_ids = user_ids + completion_ids
 
         # Truncate — keep full prompt, trim completion if needed
@@ -131,7 +131,7 @@ def make_tokenize_fn(tokenizer, max_seq_length):
                 user_ids = user_ids[: max_seq_length - 1]
                 completion_ids = completion_ids[:1]
             else:
-                completion_ids = completion_ids[:max_comp]
+                completion_ids = completion_ids[:max_comp - 1] + [tokenizer.eos_token_id]
             input_ids = user_ids + completion_ids
 
         prompt_len = len(user_ids)
@@ -315,9 +315,9 @@ def main():
         # Logging & eval
         logging_steps=10,
         eval_strategy="steps",
-        eval_steps=500,
+        eval_steps=1000,
         save_strategy="steps",
-        save_steps=500,
+        save_steps=1000,
         save_total_limit=3,
         load_best_model_at_end=True,
         metric_for_best_model="eval_loss",
