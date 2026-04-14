@@ -21,3 +21,4 @@ venv/
 outputs_ddp/
 output_model/
 training_log.txt
+*.engine

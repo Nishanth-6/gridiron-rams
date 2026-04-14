@@ -8,7 +8,8 @@ Why KV cache matters:
   On a 270M model with vocab=256K this drops runtime GPU from ~6 GB to ~1.5 GB.
 
 What this exports:
-  Inputs  : input_ids (1, 1)  +  past_key_i / past_value_i  (1, kv_heads, past_seq, head_dim)
+  Inputs  : input_ids (1, seq)  +  attention_mask (1, past+seq)
+            + past_key_i / past_value_i  (1, kv_heads, past_seq, head_dim)
   Outputs : logits    (1, 1, vocab)  +  present_key_i / present_value_i
             └── logits is LAST-TOKEN ONLY — no need to slice in inference code
 
@@ -18,6 +19,17 @@ What this exports:
 Usage:
     python export_onnx.py
     python export_onnx.py --model /path/to/hf_model --output model.onnx
+
+Fixes vs original:
+  1. attention_mask passed to model so causal mask covers past+current tokens
+     (fixes RuntimeError: expanded size 16 must match existing size 8)
+  2. cache_position built from past_seq offset, not from zero
+     (fixes attention mask shape mismatch on Jetson / transformers 4.50.x)
+  3. KV extraction uses returned_cache.key_cache[i] / .value_cache[i]
+     (fixes AttributeError: DynamicCache has no attribute 'layers' on 4.50.x)
+  4. torch_dtype=torch.float32 used in from_pretrained (not dtype=)
+     (fixes TypeError: Object of type dtype is not JSON serializable)
+  5. attention_mask added to input_names, dynamic_axes, and export args
 """
 
 import os
@@ -25,7 +37,7 @@ import json
 import argparse
 import torch
 import torch.nn as nn
-from transformers import AutoTokenizer, AutoModelForCausalLM
+from transformers import AutoModelForCausalLM
 from config import MODEL_DIR, ONNX_PATH, OPT_INPUT_TOKENS
 
 
@@ -49,12 +61,15 @@ class GemmaWithKVCache(nn.Module):
         self.model      = model
         self.num_layers = model.config.num_hidden_layers
 
-    def forward(self, input_ids: torch.Tensor, *flat_past_kv: torch.Tensor):
-        # Gemma3 (recent transformers) requires a DynamicCache, not tuple-of-tuples.
-        # DynamicCache.update() registers each layer's KV tensors by index.
-        # Imported inside forward so the module-level import doesn't fail on
-        # older transformers that lack this class.
-        from transformers.cache_utils import DynamicCache  # noqa: PLC0415
+    def forward(
+        self,
+        input_ids:      torch.Tensor,   # (1, seq_len)
+        attention_mask: torch.Tensor,   # (1, past_seq + seq_len) — full context
+        *flat_past_kv:  torch.Tensor,   # alternating key_i, value_i tensors
+    ):
+        from transformers.cache_utils import DynamicCache
+
+        # Reconstruct DynamicCache from flat KV tensors
         cache = DynamicCache()
         for i in range(self.num_layers):
             cache.update(
@@ -63,23 +78,35 @@ class GemmaWithKVCache(nn.Module):
                 layer_idx=i,
             )
 
+        # cache_position: absolute positions of current input tokens in sequence
+        # Must start at past_seq, not 0 — otherwise the causal mask is built
+        # only over current tokens, producing wrong shape [1,1,seq,seq]
+        # instead of correct [1,1,seq,past+seq].
+        past_seq       = flat_past_kv[0].shape[2]
+        seq_len        = input_ids.shape[1]
+        cache_position = torch.arange(
+            past_seq, past_seq + seq_len,
+            device=input_ids.device,
+        )
+
         out = self.model(
             input_ids=input_ids,
+            attention_mask=attention_mask,   # full-context mask → correct causal mask shape
             past_key_values=cache,
             use_cache=True,
+            cache_position=cache_position,
         )
 
         # Last-token logits only: (1, seq, vocab) → (1, 1, vocab)
-        # Avoids materialising 384 × 256128 × 4B = ~393 MB per decode step.
         last_logits = out.logits[:, -1:, :]
 
-        # Extract KV tensors from the returned cache.
-        # transformers ≥4.56 uses DynamicCache with .layers[i].keys/.values
-        flat_present = []
+        # Extract updated KV tensors — transformers 4.50.x uses .key_cache/.value_cache
+        # (not .layers[i].keys which is ≥4.56 syntax)
+        flat_present   = []
         returned_cache = out.past_key_values
         for i in range(self.num_layers):
-            flat_present.append(returned_cache.layers[i].keys)
-            flat_present.append(returned_cache.layers[i].values)
+            flat_present.append(returned_cache.key_cache[i])
+            flat_present.append(returned_cache.value_cache[i])
 
         return (last_logits, *flat_present)
 
@@ -91,12 +118,11 @@ def read_kv_config(model) -> dict:
     Works for both standard MHA (num_kv_heads == num_heads)
     and GQA (num_kv_heads < num_heads).
     """
-    cfg = model.config
+    cfg          = model.config
     num_layers   = cfg.num_hidden_layers
     num_kv_heads = getattr(cfg, "num_key_value_heads",
                            getattr(cfg, "num_heads", cfg.num_attention_heads))
 
-    # head_dim: explicit field (Gemma3) or derived
     if hasattr(cfg, "head_dim"):
         head_dim = cfg.head_dim
     else:
@@ -105,12 +131,13 @@ def read_kv_config(model) -> dict:
     return {
         "num_layers":   num_layers,
         "num_kv_heads": num_kv_heads,
-        "head_dim":          head_dim,
+        "head_dim":     head_dim,
     }
 
 
 def build_io_names(num_layers: int) -> tuple[list[str], list[str]]:
-    input_names  = ["input_ids"]
+    # attention_mask is the second input, after input_ids
+    input_names  = ["input_ids", "attention_mask"]
     output_names = ["logits"]
     for i in range(num_layers):
         input_names  += [f"past_key_{i}",    f"past_value_{i}"]
@@ -120,8 +147,11 @@ def build_io_names(num_layers: int) -> tuple[list[str], list[str]]:
 
 def build_dynamic_axes(num_layers: int) -> dict:
     axes = {
-        "input_ids": {0: "batch", 1: "seq_len"},
-        "logits":    {0: "batch", 1: "seq_len"},
+        # input_ids: seq_len varies per decode step (prefill vs. 1-token decode)
+        "input_ids":      {0: "batch", 1: "seq_len"},
+        # attention_mask:  covers full past+current sequence
+        "attention_mask": {0: "batch", 1: "full_seq_len"},
+        "logits":         {0: "batch", 1: "seq_len"},
     }
     for i in range(num_layers):
         for prefix in ("past_key", "past_value"):
@@ -134,56 +164,58 @@ def build_dynamic_axes(num_layers: int) -> dict:
 # ── Main ──────────────────────────────────────────────────────────────────────
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--model",     default=MODEL_DIR,  help="HF model path")
-    ap.add_argument("--output",    default=ONNX_PATH,  help="Output ONNX path")
-    ap.add_argument("--trace-seq", default=OPT_INPUT_TOKENS, type=int,
-                    help="Sequence length used for tracing (>=1, not measured at runtime)")
+    ap.add_argument("--model",     default=MODEL_DIR, help="HF model path")
+    ap.add_argument("--output",    default=ONNX_PATH, help="Output ONNX path")
+    ap.add_argument("--trace-seq", default=8, type=int,
+                    help="Sequence length used for tracing (≥2)")
     args = ap.parse_args()
 
     # ── Load in FP32 ─────────────────────────────────────────────────────────
     # BF16 collapses small activations to zero during ONNX tracing.
     # TRT handles its own precision internally after import.
-    # NOTE: `dtype` not `torch_dtype` — the latter is deprecated in recent transformers.
     print(f"Loading model in FP32: {args.model}")
     model = AutoModelForCausalLM.from_pretrained(
         args.model,
-        dtype=torch.float32,        # not torch_dtype — deprecated
+        torch_dtype=torch.float32,   # must be torch_dtype, not dtype (dtype leaks into config JSON)
         device_map="cuda",
     )
-    model.config.use_cache = True   # must be True for KV cache export
-    model.eval()                    # must be BEFORE wrapping and tracing
+    model.config.use_cache = True    # must be True for KV cache export
+    model.eval()
 
     # ── Read KV dimensions ────────────────────────────────────────────────────
-    kv_cfg = read_kv_config(model)
+    kv_cfg       = read_kv_config(model)
     num_layers   = kv_cfg["num_layers"]
     num_kv_heads = kv_cfg["num_kv_heads"]
     head_dim     = kv_cfg["head_dim"]
 
     print(f"  num_layers   = {num_layers}")
-    print(f"  num_kv_heads = {num_kv_heads}  (GQA)" if num_kv_heads < model.config.num_attention_heads
-          else f"  num_kv_heads = {num_kv_heads}  (MHA)")
+    if num_kv_heads < model.config.num_attention_heads:
+        print(f"  num_kv_heads = {num_kv_heads}  (GQA)")
+    else:
+        print(f"  num_kv_heads = {num_kv_heads}  (MHA)")
     print(f"  head_dim     = {head_dim}")
 
     # ── Wrap model ────────────────────────────────────────────────────────────
     wrapper = GemmaWithKVCache(model)
-    wrapper.eval()                  # eval on the wrapper itself, not just the inner model
+    wrapper.eval()
 
     # ── Dummy inputs for tracing ──────────────────────────────────────────────
-    # We trace with trace_seq input tokens and trace_seq past tokens.
-    # Dynamic axes mean the actual runtime shapes can differ.
-    # Using trace_seq ≥ 2 avoids degenerate 1-token traces that sometimes
-    # miss broadcasting patterns in the attention mask.
-    trace_seq  = args.trace_seq
-    if trace_seq < 1:
-        raise ValueError("--trace-seq must be >= 1")
-    past_seq   = trace_seq        # non-zero so trace captures KV arithmetic
+    # trace_seq ≥ 2 avoids degenerate 1-token traces that miss broadcasting
+    # patterns in the attention mask.
+    trace_seq = args.trace_seq
+    past_seq  = trace_seq   # non-zero so trace captures KV arithmetic
 
-    input_ids  = torch.ones((1, trace_seq), dtype=torch.long, device="cuda")
-
+    input_ids      = torch.ones(
+        (1, trace_seq), dtype=torch.long, device="cuda"
+    )
+    # attention_mask covers the full context: past_seq + current trace_seq tokens
+    attention_mask = torch.ones(
+        (1, past_seq + trace_seq), dtype=torch.long, device="cuda"
+    )
     flat_past = [
         torch.zeros((1, num_kv_heads, past_seq, head_dim),
                     dtype=torch.float32, device="cuda")
-        for _ in range(num_layers * 2)   # alternating key, value
+        for _ in range(num_layers * 2)   # alternating key, value per layer
     ]
 
     # ── Build ONNX IO metadata ────────────────────────────────────────────────
@@ -191,14 +223,15 @@ def main():
     dynamic_axes              = build_dynamic_axes(num_layers)
 
     # ── Export ────────────────────────────────────────────────────────────────
+    kv_input_count = 2 * num_layers
     print(f"\nExporting to ONNX → {args.output}")
-    print(f"  {len(input_names)} inputs  ({2*num_layers} KV cache tensors + input_ids)")
-    print(f"  {len(output_names)} outputs ({2*num_layers} present KV tensors + logits)")
+    print(f"  {len(input_names)} inputs  ({kv_input_count} KV cache tensors + input_ids + attention_mask)")
+    print(f"  {len(output_names)} outputs ({kv_input_count} present KV tensors + logits)")
 
     with torch.no_grad():
         torch.onnx.export(
             wrapper,
-            (input_ids, *flat_past),
+            (input_ids, attention_mask, *flat_past),   # attention_mask is 2nd arg
             args.output,
             export_params=True,
             opset_version=18,
@@ -206,21 +239,18 @@ def main():
             input_names=input_names,
             output_names=output_names,
             dynamic_axes=dynamic_axes,
-            dynamo=False,           # REQUIRED: new dynamo exporter cannot map dynamic_axes
-            verbose=False,          # onto a pytree with 37 leaves — forces legacy tracer
+            dynamo=False,    # legacy tracer required: dynamo exporter can't map
+            verbose=False,   # dynamic_axes onto a pytree with 37+ leaves
         )
 
     onnx_size_mb = os.path.getsize(args.output) / 1024**2
     print(f"✓ ONNX export complete: {args.output}  ({onnx_size_mb:.0f} MB)")
 
-    # ── Save metadata for build_engine.py ─────────────────────────────────────
-    # build_engine.py needs KV dimensions to construct trtexec shape profiles
-    # without having to reload the HF model.
+    # ── Save metadata for build_engine.py ────────────────────────────────────
     meta = {
         "num_layers":        num_layers,
         "num_kv_heads":      num_kv_heads,
         "head_dim":          head_dim,
-        "trace_seq":         trace_seq,
         "vocab_size":        model.config.vocab_size,
         "input_names":       input_names,
         "output_names":      output_names,

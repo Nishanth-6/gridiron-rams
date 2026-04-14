@@ -10,7 +10,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
 
-PYTHON="${PYTHON:-/home/nbrem/.venv/bin/python}"
+PYTHON="${PYTHON:-/home/nbrem/whisper_env/bin/python}"
 
 SKIP_DOWNLOAD=false
 KEEP_ONNX=false
@@ -57,14 +57,10 @@ else
     $PYTHON build_engine.py
 fi
 
-# ── Step 4: Quick test (non-fatal) ───────────────────────────────────────────
+# ── Step 4: Quick test ───────────────────────────────────────────────────────
 echo ""
 echo "[4/4] Running quick test..."
-if ! $PYTHON test_gemma_trt.py; then
-    echo ""
-    echo "⚠ Quick test failed. Engine build completed, but runtime validation did not pass."
-    echo "  Try: python benchmark_gemma.py --n 20"
-fi
+$PYTHON test_gemma_trt.py
 
 echo ""
 echo "========================================"

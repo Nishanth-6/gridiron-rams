@@ -14,7 +14,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
 
-PYTHON="${PYTHON:-/home/nbrem/.venv/bin/python}"
+PYTHON="${PYTHON:-/home/nbrem/whisper_env/bin/python}"
 
 MODELS_ARG=()
 SKIP_EXPORT=false

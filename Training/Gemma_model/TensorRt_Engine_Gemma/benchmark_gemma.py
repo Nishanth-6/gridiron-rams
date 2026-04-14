@@ -25,7 +25,8 @@ import torch
 import tensorrt as trt
 from dataclasses import dataclass, field
 from typing import Optional
-from transformers import AutoTokenizer, AutoModelForCausalLM
+from transformers import AutoTokenizer, AutoModelForCausalLM, AutoConfig
+from transformers.generation.streamers import BaseStreamer
 
 # ── Try optional accuracy deps ────────────────────────────────────────────────
 try:
@@ -82,8 +83,33 @@ Wrap output in [RESPONSE]...[\\RESPONSE]. Use {"error": "unsupported_command"} i
 
 DATASET_FILE = "dataset_stream_new_model.jsonl"
 TRAIN_RATIO = 0.85  # must match GemmaTuning.py
+from transformers import StoppingCriteria, StoppingCriteriaList
 
+class MultiTokenStopCriteria(StoppingCriteria):
+    def __init__(self, stop_sequence: list[int], prompt_len: int):
+        self.stop_seq = torch.tensor(stop_sequence, dtype=torch.long)
+        self.prompt_len = prompt_len
 
+    def __call__(self, input_ids: torch.Tensor, scores: torch.Tensor, **kwargs) -> bool:
+        generated = input_ids[0, self.prompt_len:]  # only look at new tokens
+        if len(generated) < len(self.stop_seq):
+            return False
+        tail = generated[-len(self.stop_seq):]
+        return torch.equal(tail, self.stop_seq.to(input_ids.device))
+
+class TTFTStreamer(BaseStreamer):
+    """Captures time-to-first-token without interrupting generation."""
+    def __init__(self):
+        self.t_start: float = 0.0
+        self.ttft_ms: float | None = None
+
+    def put(self, value):
+        # Called once per token — first call gives us TTFT
+        if self.ttft_ms is None:
+            self.ttft_ms = (time.perf_counter() - self.t_start) * 1000
+
+    def end(self):
+        pass
 # ══════════════════════════════════════════════════════════════════════════════
 # 1. DATASET — reproduce GemmaTuning.py's val split
 # ══════════════════════════════════════════════════════════════════════════════
@@ -172,10 +198,17 @@ class GemmaEngine:
         seq_len = input_ids.shape[1]
         past_len = past_kv[0].shape[2]
         present_len = past_len + seq_len
+        self._stop_seq = self.tokenizer.encode("[\\RESPONSE]", add_special_tokens=False)
 
         self.context.set_input_shape("input_ids", (1, seq_len))
         self.context.set_tensor_address("input_ids", input_ids.data_ptr())
-
+        # ▼▼▼ ADD THIS BLOCK ▼▼▼
+        full_seq_len        = past_len + seq_len
+        attention_mask      = torch.ones((1, full_seq_len), dtype=torch.int64, device="cuda")
+        self._attn_mask_buf = attention_mask   # keep alive until synchronize()
+        self.context.set_input_shape("attention_mask", (1, full_seq_len))
+        self.context.set_tensor_address("attention_mask", attention_mask.data_ptr())
+        # ▲▲▲ END ADD ▲▲▲
         dummy_addr = self._kv_dummy.data_ptr()
         for i in range(self.n_kv_layers):
             k, v = past_kv[i * 2], past_kv[i * 2 + 1]
@@ -213,6 +246,12 @@ class GemmaEngine:
         self.stream.synchronize()
         return logits, present_kv
 
+    def _check_stop(self, generated: list[int]) -> bool:
+        n = len(self._stop_seq)
+        if len(generated) < n:
+            return False
+        return generated[-n:] == self._stop_seq
+
     def generate_timed(
         self, input_ids: torch.Tensor, max_new_tokens: int = MAX_OUTPUT_TOKENS_INFERENCE
     ):
@@ -241,7 +280,7 @@ class GemmaEngine:
                     ],
                     dim=1,
                 )
-                if eos_id is not None and next_tok == eos_id:
+                if next_tok == eos_id or self._check_stop(generated):
                     break
             total_ms = (time.perf_counter() - t_start) * 1000
             n_new = current.shape[1] - input_ids.shape[1]
@@ -266,7 +305,7 @@ class GemmaEngine:
             if step == 0:
                 ttft_ms = (time.perf_counter() - t_start) * 1000
             generated.append(next_tok)
-            if eos_id is not None and next_tok == eos_id:
+            if next_tok == eos_id or self._check_stop(generated):
                 break
             current_ids = torch.tensor([[next_tok]], dtype=torch.int64, device="cuda")
 
@@ -277,17 +316,20 @@ class GemmaEngine:
         return output, ttft_ms or total_ms, total_ms, n_new
 
 
-# ══════════════════════════════════════════════════════════════════════════════
-# 2b. HF MODEL (native transformers, for comparison)
-# ══════════════════════════════════════════════════════════════════════════════
 class HFGemmaEngine:
     """Wraps a HuggingFace model with the same generate_timed() interface."""
-
     def __init__(self, model_name_or_path: str, tokenizer):
         self.tokenizer = tokenizer
         print(f"Loading HF model: {model_name_or_path}")
+
+        # Patch config to remove hybrid cache conflict before loading
+        config = AutoConfig.from_pretrained(model_name_or_path)
+        config.cache_implementation = None
+        config.use_cache = True
+
         self.model = AutoModelForCausalLM.from_pretrained(
             model_name_or_path,
+            config=config,
             torch_dtype=torch.bfloat16,
             device_map="auto",
         )
@@ -296,41 +338,52 @@ class HFGemmaEngine:
             f"✓ HF model loaded  ({sum(p.numel() for p in self.model.parameters())/1e6:.1f}M params)"
         )
 
+    def _check_stop(self, generated: list[int], stop_str: str = "[\\RESPONSE]") -> bool:
+        if len(generated) < 3:
+            return False
+        tail = self.tokenizer.decode(generated[-6:], skip_special_tokens=True)
+        return stop_str in tail
+
     def generate_timed(
         self, input_ids: torch.Tensor, max_new_tokens: int = MAX_OUTPUT_TOKENS_INFERENCE
     ):
-        eos_id = self.tokenizer.eos_token_id
-        ids = input_ids.to(self.model.device)
-        ttft_ms = None
-        t_start = time.perf_counter()
+        device = self.model.device
+        ids = input_ids.to(device)
+        attention_mask = torch.ones_like(ids)
 
-        generated = []
-        past_key_values = None
-        current_ids = ids
+        
+        stop_sequence = self.tokenizer.encode("[\\RESPONSE]", add_special_tokens=False)
+        # → [5643, 175325, 236842]
 
+        stopping_criteria = StoppingCriteriaList([
+            MultiTokenStopCriteria(stop_sequence, prompt_len=ids.shape[1])
+        ])
+
+
+        streamer = TTFTStreamer()
+        streamer.t_start = time.perf_counter()
+
+        
         with torch.no_grad():
-            for step in range(max_new_tokens):
-                outputs = self.model(
-                    input_ids=current_ids,
-                    past_key_values=past_key_values,
-                    use_cache=True,
-                )
-                next_tok = int(outputs.logits[0, -1, :].argmax())
-                past_key_values = outputs.past_key_values
-                if step == 0:
-                    ttft_ms = (time.perf_counter() - t_start) * 1000
-                generated.append(next_tok)
-                if eos_id is not None and next_tok == eos_id:
-                    break
-                current_ids = torch.tensor(
-                    [[next_tok]], dtype=torch.long, device=self.model.device
-                )
+            output_ids = self.model.generate(
+                input_ids=ids,
+                attention_mask=attention_mask,
+                max_new_tokens=max_new_tokens,
+                do_sample=False,
+                use_cache=True,
+                streamer=streamer,
+                top_p=None,
+                top_k=None,
+                stopping_criteria=stopping_criteria,
+                eos_token_id=None,       # ← disable single-token eos entirely
+                pad_token_id=self.tokenizer.eos_token_id,
+            )
 
-        total_ms = (time.perf_counter() - t_start) * 1000
-        n_new = len(generated)
-        gen_t = torch.tensor([generated], dtype=torch.long)
-        output = torch.cat([input_ids.cpu(), gen_t], dim=1)
-        return output, ttft_ms or total_ms, total_ms, n_new
+        total_ms = (time.perf_counter() - streamer.t_start) * 1000
+        ttft_ms = streamer.ttft_ms or total_ms
+
+        n_new = output_ids.shape[1] - ids.shape[1]
+        return output_ids.cpu(), ttft_ms, total_ms, n_new
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -993,6 +1046,8 @@ def main():
         help="Also benchmark the HF model from MODEL_REPO (default: on)",
     )
     ap.add_argument("--no-hf", action="store_true", help="Skip HF model benchmark")
+    ap.add_argument("--no-trt", action="store_true", help="Skip HF model benchmark")
+
     ap.add_argument(
         "--hf-model",
         default=MODEL_DIR,
@@ -1013,6 +1068,7 @@ def main():
     args = ap.parse_args()
 
     run_hf = args.hf and not args.no_hf
+    run_trt = not args.no_trt
 
     labels = args.labels or [os.path.basename(e) for e in args.engines]
     if len(labels) != len(args.engines):
@@ -1037,14 +1093,14 @@ def main():
     # Run benchmark for each engine
     all_stats: list[BenchStats] = []
     all_results: list[list[SampleResult]] = []
-
-    for engine_path, label in zip(args.engines, labels):
-        print(f"\n{'='*60}")
-        print(f"  Engine: {engine_path}  ({label})")
-        print(f"{'='*60}")
-        stats, results = bench_engine(engine_path, tokenizer, val_rows, monitor, label)
-        all_stats.append(stats)
-        all_results.append(results)
+    if run_trt:
+        for engine_path, label in zip(args.engines, labels):
+            print(f"\n{'='*60}")
+            print(f"  Engine: {engine_path}  ({label})")
+            print(f"{'='*60}")
+            stats, results = bench_engine(engine_path, tokenizer, val_rows, monitor, label)
+            all_stats.append(stats)
+            all_results.append(results)
 
     # Run HF model benchmark
     if run_hf:

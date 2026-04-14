@@ -92,9 +92,9 @@ torch.backends.cuda.enable_math_sdp(True)
 
 MODELS = [
     "openai/whisper-tiny",
-    "openai/whisper-small",
-    "openai/whisper-medium",
-    "openai/whisper-large-v3",
+    #"openai/whisper-small",
+    #"openai/whisper-medium",
+    #"openai/whisper-large-v3",
 ]
 
 DATASET_PRESET = "librispeech_clean_test"
@@ -115,7 +115,7 @@ DATASET_NAME   = _p["name"]
 DATASET_SUBSET = _p["subset"]
 DATASET_SPLIT  = _p["split"]
 
-NUM_SAMPLES    = 1000
+NUM_SAMPLES    = 50
 LANGUAGE       = "english"
 TASK           = "transcribe"
 MAX_NEW_TOKENS = 256
@@ -553,7 +553,7 @@ class PowerSampler:
             joules = avg_watt * elapsed_s
         else:
             times  = np.array([s[0] for s in self._samples])
-            joules = float(np.trapezoid(mw_arr / 1000.0, times))
+            joules = float(np.trapz(mw_arr / 1000.0, times))
 
         return joules, avg_watt, self._source
 

@@ -38,5 +38,5 @@ MAX_DEC_SEQ  = 448   # Whisper's hard architectural maximum
 
 # ── trtexec build settings ────────────────────────────────────────────────────
 BUILDER_OPT_LEVEL = 4
-WORKSPACE_MB      = 8000
-PYTHON            = "/path/to/.venv/bin/python"
+WORKSPACE_MB      = 4096
+PYTHON            = "/home/nbrem/whisper_env/bin/activate"
