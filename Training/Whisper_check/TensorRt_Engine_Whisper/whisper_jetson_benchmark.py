@@ -733,57 +733,142 @@ def print_environment_checks():
 
 # ── Inference ─────────────────────────────────────────────────────────────────
 
-def infer_single(
-    model, processor, audio_array: np.ndarray,
-    sampling_rate: int, device: torch.device,
-) -> Tuple[str, float, float, int]:
-    inputs = processor(audio_array, sampling_rate=sampling_rate,
-                       return_tensors="pt")
-    input_features = inputs.input_features.to(device, dtype=DTYPE)
+class WhisperHF:
+    """HF Whisper runner aligned with TRT server naming (`transcribe`)."""
 
-    streamer = TextIteratorStreamer(processor.tokenizer,
-                                    skip_special_tokens=True, skip_prompt=True)
-    gen_kwargs = dict(
-        input_features=input_features,
-        language=LANGUAGE, task=TASK,
-        max_new_tokens=MAX_NEW_TOKENS,
-        streamer=streamer,
-    )
+    def __init__(
+        self,
+        model_id: str,
+        device: torch.device,
+        max_new_tokens: int = MAX_NEW_TOKENS,
+        language: str = LANGUAGE,
+        task: str = TASK,
+    ):
+        self.device = device
+        self.max_new_tokens = max_new_tokens
+        self.language = language
+        self.task = task
 
-    ttft_s = None; chunks = []; n_tokens = 0
+        self.processor = WhisperProcessor.from_pretrained(model_id)
+        model = WhisperForConditionalGeneration.from_pretrained(
+            model_id, torch_dtype=DTYPE, low_cpu_mem_usage=True).to(device)
+        model.eval()
+        model.generation_config.max_length = None
+        self.model = torch.compile(model, mode="reduce-overhead", fullgraph=False)
 
-    def _gen():
-        with torch.no_grad(), torch.autocast(device_type="cuda", dtype=torch.float16):
-            model.generate(**gen_kwargs)
+    def warmup(self, warmup: list):
+        for ws in warmup:
+            raw = ws["audio"]
+            wb = raw.get("bytes") or open(raw["path"], "rb").read()
+            wa, wsr = sf.read(io.BytesIO(wb), dtype="float32", always_2d=False)
+            if wa.ndim > 1:
+                wa = wa.mean(axis=1)
+            with torch.no_grad(), torch.autocast(device_type="cuda", dtype=DTYPE):
+                fi = self.processor(wa, sampling_rate=wsr, return_tensors="pt") \
+                    .input_features.to(self.device, dtype=DTYPE)
+                self.model.generate(
+                    fi,
+                    language=self.language,
+                    task=self.task,
+                    max_new_tokens=32,
+                )
+        torch.cuda.synchronize(self.device)
 
-    thread = Thread(target=_gen, daemon=True)
-    torch.cuda.synchronize(device)
-    t_start = time.perf_counter()
-    thread.start()
+    def transcribe(
+        self,
+        audio_array: np.ndarray,
+        sampling_rate: int,
+    ) -> Tuple[str, float, float, int]:
+        inputs = self.processor(
+            audio_array,
+            sampling_rate=sampling_rate,
+            return_tensors="pt",
+        )
+        input_features = inputs.input_features.to(self.device, dtype=DTYPE)
 
-    for chunk in streamer:
-        if ttft_s is None:
-            torch.cuda.synchronize(device)
-            ttft_s = time.perf_counter() - t_start
-        chunks.append(chunk)
-        n_tokens += len(processor.tokenizer.encode(chunk, add_special_tokens=False))
+        streamer = TextIteratorStreamer(
+            self.processor.tokenizer,
+            skip_special_tokens=True,
+            skip_prompt=True,
+        )
+        gen_kwargs = dict(
+            input_features=input_features,
+            language=self.language,
+            task=self.task,
+            max_new_tokens=self.max_new_tokens,
+            streamer=streamer,
+        )
 
-    thread.join()
-    torch.cuda.synchronize(device)
-    total_s = time.perf_counter() - t_start
-    return "".join(chunks).strip(), (ttft_s or total_s), total_s, n_tokens
+        ttft_s = None
+        chunks = []
+        n_tokens = 0
 
+        def _gen():
+            with torch.no_grad(), torch.autocast(device_type="cuda", dtype=torch.float16):
+                self.model.generate(**gen_kwargs)
 
+        thread = Thread(target=_gen, daemon=True)
+        torch.cuda.synchronize(self.device)
+        t_start = time.perf_counter()
+        thread.start()
+
+        for chunk in streamer:
+            if ttft_s is None:
+                torch.cuda.synchronize(self.device)
+                ttft_s = time.perf_counter() - t_start
+            chunks.append(chunk)
+            n_tokens += len(self.processor.tokenizer.encode(chunk, add_special_tokens=False))
+
+        thread.join()
+        torch.cuda.synchronize(self.device)
+        total_s = time.perf_counter() - t_start
+        return "".join(chunks).strip(), (ttft_s or total_s), total_s, n_tokens
+
+class WhisperTRTBenchmark:
+    """TRT Whisper runner aligned with server naming (`transcribe`)."""
+
+    def __init__(
+        self,
+        model_id: str,
+        engine_dir: Path,
+        device: torch.device,
+        max_new_tokens: int = MAX_NEW_TOKENS,
+        language: str = LANGUAGE,
+        task: str = TASK,
+    ):
+        self.device = device
+        self.processor = WhisperProcessor.from_pretrained(model_id)
+        self.runner = _get_trt_module().WhisperTRT(
+            engine_dir=engine_dir,
+            processor=self.processor,
+            device=device,
+            max_new_tokens=max_new_tokens,
+            language=language,
+            task=task,
+        )
+
+    def warmup(self, warmup: list):
+        for ws in warmup:
+            raw = ws["audio"]
+            wb = raw.get("bytes") or open(raw["path"], "rb").read()
+            wa, wsr = sf.read(io.BytesIO(wb), dtype="float32", always_2d=False)
+            if wa.ndim > 1:
+                wa = wa.mean(axis=1)
+            self.transcribe(wa, wsr)
+        torch.cuda.synchronize(self.device)
+
+    def transcribe(self, audio_array: np.ndarray, sampling_rate: int):
+        return self.runner.transcribe(audio_array, sampling_rate)
 # ── Per-clip runner ───────────────────────────────────────────────────────────
 
 def _run_clip(
     sample: dict,
-    infer_fn,
+    transcribe_fn,
     device: torch.device,
     engine_mem_mb: float,      # pre-measured via _smi_process_mem_mb(); stable per model
 ) -> SampleMetrics:
     """
-    Decode audio, run infer_fn, collect telemetry, return SampleMetrics.
+    Decode audio, run transcribe_fn, collect telemetry, return SampleMetrics.
 
     engine_mem_mb is passed in rather than sampled here because:
       - TRT allocations are static after engine load (no per-clip variation)
@@ -808,7 +893,7 @@ def _run_clip(
     _ps.start()
     _gpu_s.start()
 
-    prediction, ttft_s, total_s, n_tokens = infer_fn(audio_array, sr)
+    prediction, ttft_s, total_s, n_tokens = transcribe_fn(audio_array, sr)
     prediction = re.sub(r"[^\w\s]", "", prediction.lower().strip())
 
     energy_j, avg_power_w, power_source = _ps.stop()
@@ -852,13 +937,15 @@ def _benchmark_hf(model_id: str, warmup: list,
     tag = model_id.split("/")[-1]
     print(f"\n{'='*64}\n  Model : {tag}\n{'='*64}")
 
-    t0        = time.perf_counter()
-    processor = WhisperProcessor.from_pretrained(model_id)
-    model     = WhisperForConditionalGeneration.from_pretrained(
-        model_id, torch_dtype=DTYPE, low_cpu_mem_usage=True).to(device)
-    model.eval(); model.generation_config.max_length = None
+    t0 = time.perf_counter()
     print("  Compiling (torch.compile) …")
-    model = torch.compile(model, mode="reduce-overhead", fullgraph=False)
+    runner = WhisperHF(
+        model_id=model_id,
+        device=device,
+        max_new_tokens=MAX_NEW_TOKENS,
+        language=LANGUAGE,
+        task=TASK,
+    )
     print(f"  Loaded {time.perf_counter()-t0:.1f}s")
 
     mem_tracker = ProcessMemoryTracker(device)
@@ -869,25 +956,14 @@ def _benchmark_hf(model_id: str, warmup: list,
     print(f"  Process GPU memory (initial): {engine_mem_mb:.0f} MB")
 
     print(f"  Warmup ({len(warmup)} clips) …")
-    for ws in warmup:
-        raw = ws["audio"]; wb = raw.get("bytes") or open(raw["path"], "rb").read()
-        wa, wsr = sf.read(io.BytesIO(wb), dtype="float32", always_2d=False)
-        if wa.ndim > 1: wa = wa.mean(axis=1)
-        with torch.no_grad(), torch.autocast(device_type="cuda", dtype=DTYPE):
-            fi = processor(wa, sampling_rate=wsr, return_tensors="pt") \
-                     .input_features.to(device, dtype=DTYPE)
-            model.generate(fi, language=LANGUAGE, task=TASK, max_new_tokens=32)
-    torch.cuda.synchronize(device)
+    runner.warmup(warmup)
     engine_mem_mb = max(engine_mem_mb, mem_tracker.current_peak_mb())
     print(f"  Process GPU memory (post-warmup): {engine_mem_mb:.0f} MB")
-
-    def _infer(audio_array, sr):
-        return infer_single(model, processor, audio_array, sr, device)
 
     result = ModelResult(model_id=model_id)
     print(f"  Running {len(dataset)} clips …")
     for i, sample in enumerate(dataset):
-        sm = _run_clip(sample, _infer, device, engine_mem_mb)
+        sm = _run_clip(sample, runner.transcribe, device, engine_mem_mb)
         if i < 3:
             engine_mem_mb = max(engine_mem_mb, mem_tracker.current_peak_mb())
             sm.engine_mem_used_mb = engine_mem_mb
@@ -901,11 +977,9 @@ def _benchmark_hf(model_id: str, warmup: list,
         sm.engine_mem_peak_mb = max(sm.engine_mem_peak_mb, engine_mem_mb)
         sm.engine_mem_used_mb = max(sm.engine_mem_used_mb, engine_mem_mb)
 
-    del model; gc.collect(); torch.cuda.empty_cache()
+    del runner; gc.collect(); torch.cuda.empty_cache()
     _print_aggregate(result)
     return result
-
-
 # ── TensorRT backend ──────────────────────────────────────────────────────────
 
 def _benchmark_trt(model_id: str, warmup: list,
@@ -919,11 +993,15 @@ def _benchmark_trt(model_id: str, warmup: list,
             f"TRT engines not found at {eng_dir}\n"
             f"Run: python build_whisper_trt.py --models {tag}")
 
-    t0        = time.perf_counter()
-    processor = WhisperProcessor.from_pretrained(model_id)
-    runner    = _get_trt_module().WhisperTRT(
-        engine_dir=eng_dir, processor=processor, device=device,
-        max_new_tokens=MAX_NEW_TOKENS, language=LANGUAGE, task=TASK)
+    t0 = time.perf_counter()
+    runner = WhisperTRTBenchmark(
+        model_id=model_id,
+        engine_dir=eng_dir,
+        device=device,
+        max_new_tokens=MAX_NEW_TOKENS,
+        language=LANGUAGE,
+        task=TASK,
+    )
     print(f"  Loaded {time.perf_counter()-t0:.1f}s")
 
     mem_tracker = ProcessMemoryTracker(device)
@@ -935,12 +1013,7 @@ def _benchmark_trt(model_id: str, warmup: list,
     print(f"  Process GPU memory (initial): {engine_mem_mb:.0f} MB")
 
     print(f"  Warmup ({len(warmup)} clips) …")
-    for ws in warmup:
-        raw = ws['audio']; wb = raw.get('bytes') or open(raw['path'], 'rb').read()
-        wa, wsr = sf.read(io.BytesIO(wb), dtype='float32', always_2d=False)
-        if wa.ndim > 1: wa = wa.mean(axis=1)
-        runner.transcribe(wa, wsr)
-    torch.cuda.synchronize(device)
+    runner.warmup(warmup)
     engine_mem_mb = max(engine_mem_mb, mem_tracker.current_peak_mb())
     print(f"  Process GPU memory (post-warmup): {engine_mem_mb:.0f} MB")
 
@@ -965,8 +1038,6 @@ def _benchmark_trt(model_id: str, warmup: list,
 
     _print_aggregate(result)
     return result
-
-
 # ── Print helpers ─────────────────────────────────────────────────────────────
 
 def _print_clip_brief(i: int, sm: SampleMetrics):
