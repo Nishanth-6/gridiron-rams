@@ -125,3 +125,6 @@ xdg==5
 xxhash==3.6.0
 yarl==1.23.0
 zipp==1.0.0
+fastapi
+uvicorn
+python-multipart
