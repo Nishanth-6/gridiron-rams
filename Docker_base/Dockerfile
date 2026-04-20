@@ -24,6 +24,13 @@ RUN pip3 install --no-cache-dir -r /tmp/requirements.txt
 
 COPY . /project
 WORKDIR /project
-COPY print_versions.sh /usr/local/bin/print_versions.sh
-RUN chmod +x /usr/local/bin/print_versions.sh
-CMD ["/usr/local/bin/print_versions.sh"]
+
+
+ENV PATH="/usr/src/tensorrt/bin:${PATH}"
+
+COPY start_servers.sh /usr/local/bin/start_servers.sh
+RUN chmod +x /usr/local/bin/start_servers.sh
+
+ENV PATH="/usr/src/tensorrt/bin:${PATH}"
+
+CMD ["/usr/local/bin/start_servers.sh"]
