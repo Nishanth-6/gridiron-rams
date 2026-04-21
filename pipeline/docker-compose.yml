@@ -23,6 +23,22 @@ services:
     environment:
       - TZ=America/Chicago
 
+  engines:
+    build:
+      context: ./engines
+      dockerfile: Dockerfile
+    container_name: engines
+    restart: unless-stopped
+    runtime: nvidia
+    environment:
+      - NVIDIA_VISIBLE_DEVICES=all
+      - NVIDIA_DRIVER_CAPABILITIES=all
+    volumes:
+      - /home/engines:/home/engines
+    ports:
+      - "8020:8020"
+      - "8030:8030"
+
   agent:
     build:
       context: ./agent
@@ -39,6 +55,7 @@ services:
       - ./captures:/app/captures
     depends_on:
       - homeassistant
+      - engines
     extra_hosts:
       - "host.docker.internal:host-gateway"
 
@@ -54,6 +71,7 @@ services:
       - LISTENER_AGENT_URL=http://agent:8000
     depends_on:
       - agent
+      - engines
 
 volumes:
   ha_config:
