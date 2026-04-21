@@ -40,7 +40,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from transformers import AutoTokenizer
 
-MODEL_DIR = "/home/engines/GemmaModel/gridiron-rams-model/"
+MODEL_DIR = "/home/engines/GemmaModel/"
 ENGINE_PATH = "/home/engines/GemmaEngine/gemma_thor.engine"
 MAX_OUTPUT_TOKENS_INFERENCE = 128  # max new tokens during trtexec --testTime
 SYSTEM_PROMPT = """You are a Home Assistant tool-call generator.
@@ -79,12 +79,11 @@ class GemmaEngine:
 
         logger = trt.Logger(trt.Logger.WARNING)
         runtime = trt.Runtime(logger)
-
-        print(f"Loading TRT engine: {engine_path}")
         with open(engine_path, "rb") as f:
             self.engine = runtime.deserialize_cuda_engine(f.read())
         self.context = self.engine.create_execution_context()
 
+        # Discover I/O tensors and detect KV cache
         self.n_kv_layers = 0
         for i in range(self.engine.num_io_tensors):
             name = self.engine.get_tensor_name(i)
@@ -97,10 +96,12 @@ class GemmaEngine:
             self.head_dim = int(kv_shape[3])
             logits_shape = self.engine.get_tensor_shape("logits")
             self.vocab_size = int(logits_shape[-1])
+            # Dummy buffer — TRT requires non-null address even for 0-length tensors
             self._kv_dummy = torch.zeros(1, dtype=torch.float32, device="cuda")
             print(
                 f"✓ KV-cache engine: {self.n_kv_layers} layers, "
-                f"kv_heads={self.num_kv_heads}, head_dim={self.head_dim}, vocab={self.vocab_size}"
+                f"kv_heads={self.num_kv_heads}, head_dim={self.head_dim}, "
+                f"vocab={self.vocab_size}"
             )
         else:
             self.input_name = self.output_name = None
@@ -113,32 +114,39 @@ class GemmaEngine:
             shape = self.engine.get_tensor_shape(self.output_name)
             self.vocab_size = int(shape[-1])
             print(
-                f"✓ Legacy engine  input='{self.input_name}'  output='{self.output_name}'  "
-                f"vocab_size={self.vocab_size}"
+                f"✓ Legacy engine  input='{self.input_name}'  "
+                f"output='{self.output_name}'  vocab={self.vocab_size}"
             )
 
     def _forward_legacy(self, ids_gpu: torch.Tensor) -> torch.Tensor:
-        seq_len = ids_gpu.shape[1]
-        logits_gpu = torch.empty(
-            (1, seq_len, self.vocab_size), dtype=torch.float32, device="cuda"
-        )
-        self.context.set_input_shape(self.input_name, (1, seq_len))
+        seq = ids_gpu.shape[1]
+        out = torch.empty((1, seq, self.vocab_size), dtype=torch.float32, device="cuda")
+        self.context.set_input_shape(self.input_name, (1, seq))
         self.context.set_tensor_address(self.input_name, ids_gpu.data_ptr())
-        self.context.set_tensor_address(self.output_name, logits_gpu.data_ptr())
+        self.context.set_tensor_address(self.output_name, out.data_ptr())
         ok = self.context.execute_async_v3(stream_handle=self.stream.cuda_stream)
         if not ok:
             raise RuntimeError("TRT execute_async_v3 returned False")
         self.stream.synchronize()
-        return logits_gpu
+        return out
 
-    def _forward_kv(self, input_ids: torch.Tensor, past_kv: list[torch.Tensor]):
+    def _forward_kv(
+        self, input_ids: torch.Tensor, past_kv: list[torch.Tensor]
+    ) -> tuple[torch.Tensor, list[torch.Tensor]]:
         seq_len = input_ids.shape[1]
         past_len = past_kv[0].shape[2]
         present_len = past_len + seq_len
+        self._stop_seq = self.tokenizer.encode("[\\RESPONSE]", add_special_tokens=False)
 
         self.context.set_input_shape("input_ids", (1, seq_len))
         self.context.set_tensor_address("input_ids", input_ids.data_ptr())
-
+        # ▼▼▼ ADD THIS BLOCK ▼▼▼
+        full_seq_len        = past_len + seq_len
+        attention_mask      = torch.ones((1, full_seq_len), dtype=torch.int64, device="cuda")
+        self._attn_mask_buf = attention_mask   # keep alive until synchronize()
+        self.context.set_input_shape("attention_mask", (1, full_seq_len))
+        self.context.set_tensor_address("attention_mask", attention_mask.data_ptr())
+        # ▲▲▲ END ADD ▲▲▲
         dummy_addr = self._kv_dummy.data_ptr()
         for i in range(self.n_kv_layers):
             k, v = past_kv[i * 2], past_kv[i * 2 + 1]
@@ -176,17 +184,32 @@ class GemmaEngine:
         self.stream.synchronize()
         return logits, present_kv
 
-    def generate(
+    def _check_stop(self, generated: list[int]) -> bool:
+        n = len(self._stop_seq)
+        if len(generated) < n:
+            return False
+        return generated[-n:] == self._stop_seq
+
+    def generate_timed(
         self, input_ids: torch.Tensor, max_new_tokens: int = MAX_OUTPUT_TOKENS_INFERENCE
-    ) -> torch.Tensor:
+    ):
+        """
+        Returns (output_ids_cpu, ttft_ms, total_ms, n_new_tokens).
+        TTFT = time until first new token is produced.
+        """
         eos_id = self.tokenizer.eos_token_id
+        ttft_ms = None
+        t_start = time.perf_counter()
 
         if self.n_kv_layers == 0:
+            # Legacy path
             current = input_ids.to(dtype=torch.int64, device="cuda")
             generated = []
-            for _ in range(max_new_tokens):
+            for step in range(max_new_tokens):
                 logits = self._forward_legacy(current)
                 next_tok = int(logits[0, -1, :].argmax())
+                if step == 0:
+                    ttft_ms = (time.perf_counter() - t_start) * 1000
                 generated.append(next_tok)
                 current = torch.cat(
                     [
@@ -195,11 +218,13 @@ class GemmaEngine:
                     ],
                     dim=1,
                 )
-                if eos_id is not None and next_tok == eos_id:
+                if next_tok == eos_id or self._check_stop(generated):
                     break
-            return current.cpu()
+            total_ms = (time.perf_counter() - t_start) * 1000
+            n_new = current.shape[1] - input_ids.shape[1]
+            return current.cpu(), ttft_ms or total_ms, total_ms, n_new
 
-        # Fast KV path: full-prompt prefill on first call, then token-by-token decode.
+        # KV cache path
         ids = input_ids.to(dtype=torch.int64, device="cuda")
         past_kv = [
             torch.empty(
@@ -212,16 +237,21 @@ class GemmaEngine:
 
         generated = []
         current_ids = ids
-        for _ in range(max_new_tokens):
+        for step in range(max_new_tokens):
             logits, past_kv = self._forward_kv(current_ids, past_kv)
             next_tok = int(logits[0, -1, :].argmax())
+            if step == 0:
+                ttft_ms = (time.perf_counter() - t_start) * 1000
             generated.append(next_tok)
-            if eos_id is not None and next_tok == eos_id:
+            if next_tok == eos_id or self._check_stop(generated):
                 break
             current_ids = torch.tensor([[next_tok]], dtype=torch.int64, device="cuda")
 
+        total_ms = (time.perf_counter() - t_start) * 1000
+        n_new = len(generated)
         gen_t = torch.tensor([generated], dtype=torch.int64)
-        return torch.cat([input_ids.cpu(), gen_t], dim=1)
+        output = torch.cat([input_ids.cpu(), gen_t], dim=1)
+        return output, ttft_ms or total_ms, total_ms, n_new
 
 
 # ── Globals ───────────────────────────────────────────────────────────────────
@@ -244,7 +274,7 @@ async def lifespan(app: FastAPI):
     # Warmup — avoids cold-start latency on first real request
     print("[serve] Warming up engine...")
     _d = _tokenizer("warmup", return_tensors="pt")
-    _engine.generate(_d["input_ids"], max_new_tokens=4)
+    _engine.generate_timed(_d["input_ids"], max_new_tokens=8)
     print("[serve] Ready.\n")
     yield
 
@@ -305,7 +335,7 @@ def _infer(user_cmd: str, max_new_tokens: int) -> tuple[str, dict, float]:
     input_ids = inputs["input_ids"]
 
     t0 = time.perf_counter()
-    output = _engine.generate(input_ids, max_new_tokens=max_new_tokens)
+    output = _engine.generate_timed(input_ids, max_new_tokens=max_new_tokens)[0]
     ms = (time.perf_counter() - t0) * 1000
 
     new_toks = output[0][input_ids.shape[1] :]

@@ -1,0 +1,23 @@
+[
+  {
+    "label": "gemma_thor.engine",
+    "n": 1000,
+    "ttft_mean": 35.67935781500637,
+    "total_mean": 736.7497773740196,
+    "tokens_per_s": 50.06041553410124,
+    "input_tok_per_s": 261.73472449127877,
+    "energy_per_sample_j": null,
+    "avg_power_w": null,
+    "joules_per_token": null,
+    "power_source": "tegrastats_board",
+    "gpu_mean_mb": 18.0510029296875,
+    "gpu_max_mb": 19.4072265625,
+    "tool_acc": 82.39999999999999,
+    "exact_match": 81.0,
+    "valid_json": 100.0,
+    "fuzz_ratio": 94.604,
+    "fuzz_partial": 94.87,
+    "lev_norm": 0.922747968491782,
+    "bleu": 0.8321774531772851
+  }
+]

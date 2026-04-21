@@ -1,0 +1,24 @@
+# Model outputs
+
+output_model/
+outputs_full_ft/
+
+# Compiled cache
+unsloth_compiled_cache/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# Virtual environments
+.venv/
+venv/
+
+# Logs
+*.log
+outputs_ddp/
+output_model/
+training_log.txt
+*.engine

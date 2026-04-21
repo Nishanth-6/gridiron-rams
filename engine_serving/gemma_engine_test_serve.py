@@ -22,7 +22,7 @@ from typing import Optional
 import requests
 
 # ── Config ────────────────────────────────────────────────────────────────────
-DEFAULT_URL = "http://localhost:8010"
+DEFAULT_URL = "http://localhost:8020"
 MODEL_NAME = "gridiron-rams-gemma"
 
 

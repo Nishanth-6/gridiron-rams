@@ -30,7 +30,7 @@ from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from transformers import GenerationConfig, WhisperProcessor
 
 ENGINE_ROOT_DEFAULT = "/home/engines/WhisperEngine"
-DEFAULT_ENGINE = "large-v3"
+DEFAULT_ENGINE = "small"
 MODEL_MAP = {
     "tiny": "openai/whisper-tiny",
     "small": "openai/whisper-small",
