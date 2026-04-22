@@ -64,6 +64,7 @@ _MY_PID = os.getpid()
 _HAS_TEGRASTATS = None
 _HAS_SMI_POWER = None
 _HAS_SMI_UTIL = None
+_HAS_SYSFS_UTIL = None
 
 _trt_whisper_mod = None
 def _get_trt_module():
@@ -92,7 +93,7 @@ torch.backends.cuda.enable_math_sdp(True)
 
 MODELS = [
     "openai/whisper-tiny",
-    #"openai/whisper-small",
+    "openai/whisper-small",
     #"openai/whisper-medium",
     #"openai/whisper-large-v3",
 ]
@@ -115,7 +116,7 @@ DATASET_NAME   = _p["name"]
 DATASET_SUBSET = _p["subset"]
 DATASET_SPLIT  = _p["split"]
 
-NUM_SAMPLES    = 50
+NUM_SAMPLES    = 1000
 LANGUAGE       = "english"
 TASK           = "transcribe"
 MAX_NEW_TOKENS = 256
@@ -404,6 +405,19 @@ def _parse_tegrastats_total_power_mw(line: str) -> float:
     return float(sum(vals)) if vals else 0.0
 
 
+def _parse_tegrastats_gpu_util_pct(line: str) -> float:
+    """
+    Parse GPU utilization from tegrastats GR3D_FREQ token.
+    Supports common forms:
+      - GR3D_FREQ 42%
+      - GR3D_FREQ 42%@1109
+    """
+    match = re.search(r"GR3D_FREQ\s+(\d+)%", line)
+    if match:
+        return float(match.group(1))
+    return -1.0
+
+
 def _smi_gpu_power_w() -> float:
     """One-shot GPU power query via nvidia-smi; returns Watts."""
     try:
@@ -446,6 +460,35 @@ def _has_smi_util() -> bool:
     if _HAS_SMI_UTIL is None:
         _HAS_SMI_UTIL = (_smi_gpu_util_pct() >= 0.0)
     return _HAS_SMI_UTIL
+
+
+def _sysfs_gpu_util_pct() -> float:
+    """Read GPU utilization from Jetson sysfs devfreq load nodes."""
+    candidates = (
+        "/sys/devices/platform/gpu.0/load",
+        "/sys/devices/gpu.0/load",
+        "/sys/devices/platform/17000000.gpu/devfreq/17000000.gpu/load",
+    )
+    for path in candidates:
+        try:
+            raw = Path(path).read_text().strip()
+            if raw == "":
+                continue
+            val = float(raw)
+            # Jetson load is typically 0..1000 (permille); older stacks may be 0..100.
+            if val > 100.0:
+                val /= 10.0
+            return max(0.0, min(100.0, val))
+        except Exception:
+            continue
+    return -1.0
+
+
+def _has_sysfs_util() -> bool:
+    global _HAS_SYSFS_UTIL
+    if _HAS_SYSFS_UTIL is None:
+        _HAS_SYSFS_UTIL = (_sysfs_gpu_util_pct() >= 0.0)
+    return _HAS_SYSFS_UTIL
 
 
 # ── Power sampler ─────────────────────────────────────────────────────────────
@@ -566,9 +609,14 @@ class GPUSampler:
 
     Utilization
     ───────────
-    nvmlDeviceGetUtilizationRates at 10 ms.  This is the same register that
-    nvidia-smi's 'GPU-Util' column reads and works on Thor.  Previous approach
-    used tegrastats (≥100 ms cadence) which misses sub-100 ms clips entirely.
+    Priority order:
+      1) nvmlDeviceGetUtilizationRates (same register as nvidia-smi GPU-Util)
+      2) nvidia-smi --query-gpu=utilization.gpu
+      3) Jetson sysfs GPU load (/sys/.../gpu.0/load)
+      4) tegrastats GR3D_FREQ fallback
+
+    On some Jetson builds, NVML utilization is unsupported and nvidia-smi
+    returns [N/A]. In that case sysfs/tegrastats keep utilization metrics alive.
 
     Memory
     ──────
@@ -605,12 +653,45 @@ class GPUSampler:
             self._util_ok = True
             self._util_backend = "nvidia-smi"
 
+        if not self._util_ok and _has_sysfs_util():
+            self._util_ok = True
+            self._util_backend = "sysfs"
+
+        if not self._util_ok and _has_tegrastats():
+            self._util_ok = True
+            self._util_backend = "tegrastats"
+
         if self._util_backend == "nvml":
             self._source = "nvml_util+torch_mem"
         elif self._util_backend == "nvidia-smi":
             self._source = "nvidia-smi_util+torch_mem"
+        elif self._util_backend == "sysfs":
+            self._source = "sysfs_util+torch_mem"
+        elif self._util_backend == "tegrastats":
+            self._source = "tegrastats_util+torch_mem"
         else:
             self._source = "torch_mem_only"
+
+    def _poll_util_tegrastats(self):
+        proc = subprocess.Popen(
+            ["tegrastats", "--interval", "100"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+        try:
+            for line in proc.stdout:
+                if self._stop_evt.is_set():
+                    break
+                val = _parse_tegrastats_gpu_util_pct(line)
+                if val >= 0.0:
+                    self._util.append((time.perf_counter(), val))
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=1.0)
+            except Exception:
+                proc.kill()
 
     def _poll_util(self):
         while not self._stop_evt.is_set():
@@ -618,6 +699,8 @@ class GPUSampler:
                 val = _nvml_gpu_util_pct(self._nvml_handle, self._pynvml)
             elif self._util_backend == "nvidia-smi":
                 val = _smi_gpu_util_pct()
+            elif self._util_backend == "sysfs":
+                val = _sysfs_gpu_util_pct()
             else:
                 val = -1.0
             if val >= 0.0:
@@ -637,7 +720,10 @@ class GPUSampler:
         self._mem_mb.clear()
 
         if self._util_ok:
-            self._thread_util = Thread(target=self._poll_util, daemon=True)
+            target = self._poll_util
+            if self._util_backend == "tegrastats":
+                target = self._poll_util_tegrastats
+            self._thread_util = Thread(target=target, daemon=True)
             self._thread_util.start()
 
         if torch.cuda.is_available():
@@ -718,6 +804,9 @@ def print_environment_checks():
 
     print(f"[Env] tegrastats             : {'available' if _has_tegrastats() else 'unavailable'}")
     print(f"[Env] nvidia-smi power       : {_smi_gpu_power_w():.2f} W")
+    sysfs_u = _sysfs_gpu_util_pct()
+    print(f"[Env] sysfs gpu util        : {sysfs_u:.1f}%" if sysfs_u >= 0 else
+          "[Env] sysfs gpu util        : unavailable")
 
     # nvidia-smi process mem for current PID
     proc_mb = _smi_process_mem_mb(_MY_PID)
