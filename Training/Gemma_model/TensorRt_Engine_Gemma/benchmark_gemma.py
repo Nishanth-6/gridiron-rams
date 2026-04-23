@@ -83,6 +83,7 @@ Wrap output in [RESPONSE]...[\\RESPONSE]. Use {"error": "unsupported_command"} i
 
 DATASET_FILE = "dataset_stream_new_model.jsonl"
 TRAIN_RATIO = 0.85  # must match GemmaTuning.py
+_MY_PID = os.getpid()
 from transformers import StoppingCriteria, StoppingCriteriaList
 
 class MultiTokenStopCriteria(StoppingCriteria):
@@ -434,14 +435,77 @@ def _has_tegrastats() -> bool:
 
 
 def _parse_tegrastats_total_power_mw(line: str) -> float:
-    """Get GPU power in mW from a tegrastats line. Example line:
-    03-16-2026 15:13:31 RAM 30866/125772MB (lfb 105x4MB) CPU [4%@972,0%@972,0%@972,2%@972,2%@972,2%@972,0%@972,0%@972,1%@972,3%@972,1%@972,0%@972,4%@972,2%@972] cpu@37.406C tj@37.406C soc012@36.968C soc345@35.437C VDD_GPU 1976mW/1976mW VDD_CPU_SOC_MSS 3952mW/3952mW VIN_SYS_5V0 5140mW/5191mW VIN 15020mW/15744mW
-
     """
-    match = re.search(r"VDD_GPU\s+(\d+)mW/\d+mW", line)
-    if match:
-        return float(match.group(1))
+    Match Whisper benchmark behavior: sum all instantaneous rail readings.
+    Example tokens: `VDD_IN 3376mW/3356mW`, `VDD_SOC 1003mW/1003mW`.
+    """
+    vals = [int(v) for v in re.findall(r"(\d+)mW/\d+mW", line)]
+    return float(sum(vals)) if vals else 0.0
+
+
+def _smi_process_mem_mb(pid: int) -> float:
+    """GPU memory used by process `pid` via nvidia-smi --query-compute-apps."""
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+        )
+        for line in out.strip().splitlines():
+            parts = line.split(",")
+            if len(parts) != 2:
+                continue
+            try:
+                if int(parts[0].strip()) == pid:
+                    return float(parts[1].strip())
+            except ValueError:
+                continue
+    except Exception:
+        pass
     return 0.0
+
+
+def _current_process_gpu_mem_mb() -> float:
+    """Best current estimate of this process GPU footprint."""
+    smi_mb = _smi_process_mem_mb(_MY_PID)
+    if torch.cuda.is_available():
+        alloc_mb = torch.cuda.memory_allocated() / 1e6
+        reserved_mb = torch.cuda.memory_reserved() / 1e6
+        return max(smi_mb, alloc_mb, reserved_mb)
+    return smi_mb
+
+
+class ProcessMemoryTracker:
+    """Poll process GPU memory and keep peak observed value."""
+
+    INTERVAL_S = 0.5
+
+    def __init__(self):
+        self._stop_evt = threading.Event()
+        self._thread = None
+        self._peak_mb = 0.0
+
+    def _poll(self):
+        while not self._stop_evt.is_set():
+            self._peak_mb = max(self._peak_mb, _current_process_gpu_mem_mb())
+            time.sleep(self.INTERVAL_S)
+
+    def start(self):
+        self._stop_evt.clear()
+        self._peak_mb = _current_process_gpu_mem_mb()
+        self._thread = threading.Thread(target=self._poll, daemon=True)
+        self._thread.start()
+
+    def current_peak_mb(self) -> float:
+        self._peak_mb = max(self._peak_mb, _current_process_gpu_mem_mb())
+        return self._peak_mb
+
+    def stop(self) -> float:
+        self._stop_evt.set()
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+        return self.current_peak_mb()
 
 
 class PowerMonitor:
@@ -457,6 +521,8 @@ class PowerMonitor:
         self._readings: list[float] = []
         self._thread: Optional[threading.Thread] = None
         self._stop = threading.Event()
+        self._disabled = False
+        self._t_start = 0.0
         self._nvml_handle, self._pynvml = _nvml_init_handle()
 
         if _has_tegrastats():
@@ -471,6 +537,9 @@ class PowerMonitor:
         else:
             self._backend = "none"
             self._source = "unavailable"
+
+    def disable(self):
+        self._disabled = True
 
     def _poll_tegrastats(self):
         proc = subprocess.Popen(
@@ -488,7 +557,10 @@ class PowerMonitor:
                     self._readings.append(mw)
         finally:
             proc.terminate()
-            proc.wait()
+            try:
+                proc.wait(timeout=1.0)
+            except Exception:
+                proc.kill()
 
     def _poll_smi(self):
         while not self._stop.is_set():
@@ -507,7 +579,8 @@ class PowerMonitor:
     def start(self):
         self._readings.clear()
         self._stop.clear()
-        if self._backend != "none":
+        self._t_start = time.perf_counter()
+        if self._backend != "none" and not self._disabled:
             target = self._poll_tegrastats
             if self._backend == "nvidia-smi":
                 target = self._poll_smi
@@ -518,16 +591,29 @@ class PowerMonitor:
 
     def stop(self) -> tuple[Optional[float], str]:
         """Returns (mean_power_watts, source)."""
+        if self._disabled:
+            return None, self._source
+
         self._stop.set()
         if self._thread:
             self._thread.join(timeout=3)
+
         if not self._readings:
+            # One-shot fallback for short clips on command-based backends.
+            if self._backend == "nvidia-smi":
+                return _smi_gpu_power_w(), self._source
+            if self._backend == "nvml" and self._nvml_handle is not None:
+                return _nvml_gpu_power_mw(self._nvml_handle, self._pynvml) / 1000.0, self._source
             return None, self._source
-        return float(np.mean(self._readings)) / 1000.0, self._source
+
+        avg_watt = float(np.mean(self._readings)) / 1000.0
+        if avg_watt <= 0.0:
+            return None, self._source
+        return avg_watt, self._source
 
     @property
     def available(self):
-        return self._backend != "none"
+        return self._backend != "none" and not self._disabled
 
     @property
     def source(self):
@@ -705,6 +791,8 @@ class SampleResult:
     n_input_tokens: int
     n_new_tokens: int
     gpu_peak_mb: float
+    engine_mem_used_mb: float
+    engine_mem_peak_mb: float
     power_w: Optional[float]  # mean board power during inference
     power_source: str
     action_ok: bool
@@ -717,7 +805,11 @@ class SampleResult:
 
 
 def run_sample(
-    engine, tokenizer, row: dict, power_monitor: PowerMonitor
+    engine,
+    tokenizer,
+    row: dict,
+    power_monitor: PowerMonitor,
+    engine_mem_mb: float = 0.0,
 ) -> SampleResult:
     query = row["query"]
     prompt = build_prompt(query)
@@ -762,6 +854,8 @@ def run_sample(
         n_input_tokens=n_input,
         n_new_tokens=n_new,
         gpu_peak_mb=peak_mb,
+        engine_mem_used_mb=engine_mem_mb,
+        engine_mem_peak_mb=engine_mem_mb,
         power_w=power_w,
         power_source=power_source,
         action_ok=action_ok,
@@ -794,6 +888,8 @@ class BenchStats:
     # Memory
     gpu_mean_mb: float
     gpu_max_mb: float
+    engine_mem_mean_mb: float
+    engine_mem_peak_mb: float
     # Accuracy
     tool_acc: float
     exact_match: float
@@ -812,6 +908,8 @@ def aggregate(label: str, results: list[SampleResult]) -> BenchStats:
     n_new = [r.n_new_tokens for r in results]
     n_in = [r.n_input_tokens for r in results]
     gpu_mbs = [r.gpu_peak_mb for r in results]
+    engine_used = [r.engine_mem_used_mb for r in results]
+    engine_peak = [r.engine_mem_peak_mb for r in results]
     powers = [r.power_w for r in results if r.power_w is not None]
     srcs = [r.power_source for r in results if r.power_source]
 
@@ -823,8 +921,12 @@ def aggregate(label: str, results: list[SampleResult]) -> BenchStats:
 
     has_power = len(powers) > 0
     avg_power = float(np.mean(powers)) if has_power else None
-    energy_per_s = (avg_power * avg_total / 1000.0) if avg_power else None
-    j_per_tok = (energy_per_s / avg_n_new) if (energy_per_s and avg_n_new > 0) else None
+    energy_per_sample = (avg_power * avg_total / 1000.0) if avg_power is not None else None
+    j_per_tok = (
+        energy_per_sample / avg_n_new
+        if (energy_per_sample is not None and avg_n_new > 0)
+        else None
+    )
 
     fr_vals = [r.fuzz_ratio for r in results if r.fuzz_ratio is not None]
     fp_vals = [r.fuzz_partial for r in results if r.fuzz_partial is not None]
@@ -838,12 +940,14 @@ def aggregate(label: str, results: list[SampleResult]) -> BenchStats:
         total_mean=avg_total,
         tokens_per_s=tps,
         input_tok_per_s=in_tps,
-        energy_per_sample_j=energy_per_s,
+        energy_per_sample_j=energy_per_sample,
         avg_power_w=avg_power,
         joules_per_token=j_per_tok,
         power_source=(srcs[0] if srcs else "unavailable"),
         gpu_mean_mb=float(np.mean(gpu_mbs)),
         gpu_max_mb=float(np.max(gpu_mbs)),
+        engine_mem_mean_mb=float(np.mean(engine_used)),
+        engine_mem_peak_mb=float(np.max(engine_peak)),
         tool_acc=float(np.mean([r.action_ok for r in results])) * 100,
         exact_match=float(np.mean([r.exact_match for r in results])) * 100,
         valid_json=float(np.mean([r.valid_json for r in results])) * 100,
@@ -906,6 +1010,7 @@ def print_comparison(stats_list: list[BenchStats]):
     print("  ── Memory " + "─" * (total_w - 12))
     row("GPU peak MB (mean)", [s.gpu_mean_mb for s in stats_list], ".1f")
     row("GPU peak MB (max)", [s.gpu_max_mb for s in stats_list], ".1f")
+    row("Engine mem MB", [s.engine_mem_mean_mb for s in stats_list], ".0f")
 
     print("  ── Accuracy (higher = better) " + "─" * (total_w - 32))
     row("Tool+input acc (%)", [s.tool_acc for s in stats_list], ".2f")
@@ -970,24 +1075,39 @@ def bench_engine(
 ) -> tuple[BenchStats, list[SampleResult]]:
 
     engine = GemmaEngine(engine_path, tokenizer)
+    mem_tracker = ProcessMemoryTracker()
+    mem_tracker.start()
+    engine_mem_mb = mem_tracker.current_peak_mb()
+    print(f"Process GPU memory (initial): {engine_mem_mb:.0f} MB")
 
     # Warmup — 3 passes, not measured
     print("Warming up...")
     dummy = tokenizer("warmup", return_tensors="pt")
     for _ in range(3):
         engine.generate_timed(dummy["input_ids"], max_new_tokens=8)
+    engine_mem_mb = max(engine_mem_mb, mem_tracker.current_peak_mb())
+    print(f"Process GPU memory (post-warmup): {engine_mem_mb:.0f} MB")
     print("Ready.\n")
 
     results: list[SampleResult] = []
     n = len(val_rows)
 
     for i, row in enumerate(val_rows):
-        r = run_sample(engine, tokenizer, row, power_monitor)
+        r = run_sample(engine, tokenizer, row, power_monitor, engine_mem_mb=engine_mem_mb)
+        if i < 3:
+            engine_mem_mb = max(engine_mem_mb, mem_tracker.current_peak_mb())
+            r.engine_mem_used_mb = engine_mem_mb
+            r.engine_mem_peak_mb = engine_mem_mb
         results.append(r)
         if (i + 1) % 10 == 0 or (i + 1) == n:
             ok = sum(x.action_ok for x in results)
             avg = np.mean([x.total_ms for x in results])
             print(f"  [{i+1:4d}/{n}]  tool_input_acc={ok}/{i+1}  avg_ms={avg:.1f}")
+
+    engine_mem_mb = max(engine_mem_mb, mem_tracker.stop())
+    for r in results:
+        r.engine_mem_peak_mb = max(r.engine_mem_peak_mb, engine_mem_mb)
+        r.engine_mem_used_mb = max(r.engine_mem_used_mb, engine_mem_mb)
 
     stats = aggregate(label, results)
     return stats, results
@@ -1002,24 +1122,39 @@ def bench_hf_model(
 ) -> tuple[BenchStats, list[SampleResult]]:
     """Benchmark a native HuggingFace model (no TRT)."""
     engine = HFGemmaEngine(model_name_or_path, tokenizer)
+    mem_tracker = ProcessMemoryTracker()
+    mem_tracker.start()
+    engine_mem_mb = mem_tracker.current_peak_mb()
+    print(f"Process GPU memory (initial): {engine_mem_mb:.0f} MB")
 
     # Warmup — 3 passes, not measured
     print("Warming up HF model...")
     dummy = tokenizer("warmup", return_tensors="pt")
     for _ in range(3):
         engine.generate_timed(dummy["input_ids"], max_new_tokens=8)
+    engine_mem_mb = max(engine_mem_mb, mem_tracker.current_peak_mb())
+    print(f"Process GPU memory (post-warmup): {engine_mem_mb:.0f} MB")
     print("Ready.\n")
 
     results: list[SampleResult] = []
     n = len(val_rows)
 
     for i, row in enumerate(val_rows):
-        r = run_sample(engine, tokenizer, row, power_monitor)
+        r = run_sample(engine, tokenizer, row, power_monitor, engine_mem_mb=engine_mem_mb)
+        if i < 3:
+            engine_mem_mb = max(engine_mem_mb, mem_tracker.current_peak_mb())
+            r.engine_mem_used_mb = engine_mem_mb
+            r.engine_mem_peak_mb = engine_mem_mb
         results.append(r)
         if (i + 1) % 10 == 0 or (i + 1) == n:
             ok = sum(x.action_ok for x in results)
             avg = np.mean([x.total_ms for x in results])
             print(f"  [{i+1:4d}/{n}]  tool_input_acc={ok}/{i+1}  avg_ms={avg:.1f}")
+
+    engine_mem_mb = max(engine_mem_mb, mem_tracker.stop())
+    for r in results:
+        r.engine_mem_peak_mb = max(r.engine_mem_peak_mb, engine_mem_mb)
+        r.engine_mem_used_mb = max(r.engine_mem_used_mb, engine_mem_mb)
 
     stats = aggregate(label, results)
     return stats, results
@@ -1086,7 +1221,7 @@ def main():
     # Power monitor
     monitor = PowerMonitor(interval_ms=100)
     if args.no_energy:
-        monitor._available = False
+        monitor.disable()
     if not monitor.available:
         print("⚠  Power monitoring unavailable — energy columns will show N/A")
 
