@@ -26,11 +26,13 @@ OpenAI client example:
 """
 
 import argparse
+import importlib.util
 import json
 import re
 import time
 import uuid
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import List, Optional
 import tensorrt as trt
 import torch
@@ -40,37 +42,25 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from transformers import AutoTokenizer
 
-MODEL_DIR = "/home/engines/GemmaModel/"
-ENGINE_PATH = "/home/engines/GemmaEngine/gemma_thor.engine"
-MAX_OUTPUT_TOKENS_INFERENCE = 128  # max new tokens during trtexec --testTime
-SYSTEM_PROMPT = """You are a Home Assistant tool-call generator.
 
-Return ONLY JSON wrapped in:
-[RESPONSE]
-{ ... }
-[\RESPONSE]
-
-If unsupported or ambiguous, return:
-[RESPONSE]
-{"error":"unsupported_command"}
-[\RESPONSE]
-
-Output exactly ONE tool call.
-
-Tools:
-- HassTurnOn input: {name?, area?, floor?, domain?, device_class?}
-- HassTurnOff input: {name?, area?, floor?, domain?, device_class?}
-- HassLightSet input: {name?, area?, floor?, domain?, color?, temperature?, brightness?}
-    - brightness is 0-100
-    - temperature is int >= 0
-- GetLiveContext input: {}
-
-Schema:
-{"tool_calls":[{"name":"<tool>","input":{...}}]}
-"""
+def _load_shared_config():
+    shared_path = (
+        Path(__file__).resolve().parents[1] / "pipeline" / "engines" / "config.py"
+    )
+    spec = importlib.util.spec_from_file_location("shared_engine_config", shared_path)
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+    return module
 
 
-MODEL_NAME = "gridiron-rams-gemma"
+SHARED_CONFIG = _load_shared_config()
+
+MODEL_DIR = str(SHARED_CONFIG.GEMMA_MODEL_DIR)
+ENGINE_PATH = str(SHARED_CONFIG.GEMMA_ENGINE_PATH)
+MAX_OUTPUT_TOKENS_INFERENCE = SHARED_CONFIG.GEMMA_MAX_OUTPUT_TOKENS  # max new tokens during trtexec --testTime
+SYSTEM_PROMPT = SHARED_CONFIG.GEMMA_SYSTEM_PROMPT
+MODEL_NAME = SHARED_CONFIG.GEMMA_MODEL_NAME
 
 class GemmaEngine:
     def __init__(self, engine_path: str, tokenizer):
@@ -445,8 +435,8 @@ async def completions(req: CompletionRequest):
 # ── CLI entry-point ───────────────────────────────────────────────────────────
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--host", default="0.0.0.0")
-    parser.add_argument("--port", type=int, default=8020)
+    parser.add_argument("--host", default=SHARED_CONFIG.SERVER_HOST)
+    parser.add_argument("--port", type=int, default=SHARED_CONFIG.GEMMA_SERVER_PORT)
     parser.add_argument(
         "--workers", type=int, default=1
     )  # keep 1 — GPU is not thread-safe

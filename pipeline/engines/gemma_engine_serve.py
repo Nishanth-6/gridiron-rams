@@ -39,38 +39,21 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from transformers import AutoTokenizer
+from config import (
+    GEMMA_ENGINE_PATH,
+    GEMMA_MAX_OUTPUT_TOKENS,
+    GEMMA_MODEL_DIR,
+    GEMMA_MODEL_NAME,
+    GEMMA_SERVER_PORT,
+    GEMMA_SYSTEM_PROMPT,
+    SERVER_HOST,
+)
 
-MODEL_DIR = "/home/engines/GemmaModel/"
-ENGINE_PATH = "/home/engines/GemmaEngine/gemma_thor.engine"
-MAX_OUTPUT_TOKENS_INFERENCE = 128  # max new tokens during trtexec --testTime
-SYSTEM_PROMPT = """You are a Home Assistant tool-call generator.
-
-Return ONLY JSON wrapped in:
-[RESPONSE]
-{ ... }
-[\RESPONSE]
-
-If unsupported or ambiguous, return:
-[RESPONSE]
-{"error":"unsupported_command"}
-[\RESPONSE]
-
-Output exactly ONE tool call.
-
-Tools:
-- HassTurnOn input: {name?, area?, floor?, domain?, device_class?}
-- HassTurnOff input: {name?, area?, floor?, domain?, device_class?}
-- HassLightSet input: {name?, area?, floor?, domain?, color?, temperature?, brightness?}
-    - brightness is 0-100
-    - temperature is int >= 0
-- GetLiveContext input: {}
-
-Schema:
-{"tool_calls":[{"name":"<tool>","input":{...}}]}
-"""
-
-
-MODEL_NAME = "gridiron-rams-gemma"
+MODEL_DIR = str(GEMMA_MODEL_DIR)
+ENGINE_PATH = str(GEMMA_ENGINE_PATH)
+MAX_OUTPUT_TOKENS_INFERENCE = GEMMA_MAX_OUTPUT_TOKENS  # max new tokens during trtexec --testTime
+SYSTEM_PROMPT = GEMMA_SYSTEM_PROMPT
+MODEL_NAME = GEMMA_MODEL_NAME
 
 class GemmaEngine:
     def __init__(self, engine_path: str, tokenizer):
@@ -445,8 +428,8 @@ async def completions(req: CompletionRequest):
 # ── CLI entry-point ───────────────────────────────────────────────────────────
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--host", default="0.0.0.0")
-    parser.add_argument("--port", type=int, default=8020)
+    parser.add_argument("--host", default=SERVER_HOST)
+    parser.add_argument("--port", type=int, default=GEMMA_SERVER_PORT)
     parser.add_argument(
         "--workers", type=int, default=1
     )  # keep 1 — GPU is not thread-safe
