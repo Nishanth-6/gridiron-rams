@@ -22,6 +22,11 @@ services:
       - "8123:8123"
     environment:
       - TZ=America/Chicago
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8123/"]
+      interval: 15s
+      retries: 20
+      start_period: 60s
 
   engines:
     build:
@@ -38,6 +43,11 @@ services:
     ports:
       - "8020:8020"
       - "8030:8030"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8030/health"]
+      interval: 15s
+      retries: 40
+      start_period: 120s
 
   agent:
     build:
@@ -54,10 +64,17 @@ services:
     volumes:
       - ./captures:/app/captures
     depends_on:
-      - homeassistant
-      - engines
+      homeassistant:
+        condition: service_healthy
+      engines:
+        condition: service_healthy
     extra_hosts:
       - "host.docker.internal:host-gateway"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 15s
+      retries: 20
+      start_period: 30s
 
   listener:
     build:
@@ -69,9 +86,12 @@ services:
       - "8001:8001"
     environment:
       - LISTENER_AGENT_URL=http://agent:8000
+      - LISTENER_WHISPER_URL=http://engines:8030
     depends_on:
-      - agent
-      - engines
+      agent:
+        condition: service_healthy
+      engines:
+        condition: service_healthy
 
 volumes:
   ha_config:
