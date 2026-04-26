@@ -75,7 +75,7 @@ try:
 except ImportError:
     ENGINE_PATH = "gemma_thor-engine"
     MODEL_DIR = "output_model"
-    MODEL_REPO = "GridRams/gemma-270m-ha-full-ft_new-model"
+    MODEL_REPO = "GridRams/gemma-270m-ha-full-ft_new-model_new"
     MAX_OUTPUT_TOKENS_INFERENCE = 64
     SYSTEM_PROMPT = """Convert the user command into Home Assistant JSON.
 Wrap output in [RESPONSE]...[\\RESPONSE]. Use {"error": "unsupported_command"} if unsupported.

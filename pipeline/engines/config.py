@@ -64,7 +64,7 @@ _REPO_WHISPER_ENGINE_ROOT = (
 
 GEMMA_MODEL_REPO = os.environ.get(
     "GRIDIRON_GEMMA_MODEL_REPO",
-    "GridRams/gemma-270m-ha-full-ft_new-model",
+    "GridRams/gemma-270m-ha-full-ft_new-model_new",
 )
 GEMMA_MODEL_DIR = _resolve_storage_dir(
     "GRIDIRON_GEMMA_MODEL_DIR",
