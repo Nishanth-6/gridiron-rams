@@ -1,6 +1,6 @@
 import enum
+import io
 import logging
-import tempfile
 from collections import deque
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -8,7 +8,6 @@ from dataclasses import dataclass
 import httpx
 import numpy as np
 import torch
-import whisper
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -27,7 +26,7 @@ class AppState:
     ww_model: WakeWordModel
     wakeword_key: str
     vad_model: OnnxWrapper
-    whisper_model: whisper.Whisper
+    http_client: httpx.AsyncClient
     chunk_samples: int
 
 logger = logging.getLogger("listener")
@@ -38,19 +37,33 @@ def float_to_int16(audio: np.ndarray) -> np.ndarray:
     return (audio * 32767).astype(np.int16)
 
 
-def transcribe_command(audio: np.ndarray, whisper_model: whisper.Whisper, sample_rate: int) -> str:
-    """Transcribe float32 audio with Whisper and strip the wake word prefix."""
-    # Whisper expects float32 audio at 16kHz
-    with tempfile.NamedTemporaryFile(suffix=".wav", delete=True) as f:
-        sf.write(f.name, audio, sample_rate)
-        result = whisper_model.transcribe(f.name)
+async def transcribe_command(
+    audio: np.ndarray,
+    sample_rate: int,
+    settings: Settings,
+    http_client: httpx.AsyncClient,
+) -> str:
+    """Send audio to the whisper engine server and strip the wake word prefix."""
+    buf = io.BytesIO()
+    sf.write(buf, audio, sample_rate, format="WAV", subtype="PCM_16")
+    buf.seek(0)
 
-    # text = result["text"].strip()
-    text = result["text"]
-    if isinstance(text, str):
-        text = text.strip()
-    else:
+    try:
+        resp = await http_client.post(
+            f"{settings.whisper_url}v1/audio/transcriptions",
+            files={"file": ("audio.wav", buf, "audio/wav")},
+            data={"model": settings.whisper_model_name, "response_format": "json"},
+            timeout=settings.whisper_timeout_s,
+        )
+        resp.raise_for_status()
+    except httpx.HTTPError as e:
+        logger.error("Whisper request failed: %s", e)
+        return ""
+
+    text = resp.json().get("text", "")
+    if not isinstance(text, str):
         raise ValueError(f"Unexpected transcription result type: {type(text)}")
+    text = text.strip()
 
     # Strip wake word from start (case-insensitive)
     # TODO: This is a bit brittle.
@@ -79,25 +92,23 @@ async def lifespan(app: FastAPI):
     # Load Silero VAD model (ONNX)
     # Return type is OnnxWrapper | None, assert it's OnnxWrapper for type checking
     vad_model = load_silero_vad()
-    if not isinstance(vad_model, OnnxWrapper):
-        raise ValueError(f"Expected ONNX VAD model, got {type(vad_model)}")
-
-    # Load Whisper model
-    whisper_model = whisper.load_model(settings.whisper_model)
+    # if not isinstance(vad_model, OnnxWrapper):
+    #     raise ValueError(f"Expected ONNX VAD model, got {type(vad_model)}")
 
     logger.info("All models loaded. Wakeword key: '%s'", settings.wakeword_key)
 
-    # Store all loaded models and settings in the app state for access in the WebSocket handler
-    app.state.ctx = AppState(
-        settings=settings,
-        ww_model=ww_model,
-        wakeword_key=settings.wakeword_key,
-        vad_model=vad_model,
-        whisper_model=whisper_model,
-        chunk_samples=chunk_samples,
-    )
+    # Shared HTTP client for both whisper engine and agent calls
+    async with httpx.AsyncClient() as http_client:
+        app.state.ctx = AppState(
+            settings=settings,
+            ww_model=ww_model,
+            wakeword_key=settings.wakeword_key,
+            vad_model=vad_model,
+            http_client=http_client,
+            chunk_samples=chunk_samples,
+        )
 
-    yield
+        yield
 
 
 app = FastAPI(title="Voice Listener", lifespan=lifespan)
@@ -192,7 +203,9 @@ async def audio_ws(websocket: WebSocket):
                 logger.info("Silence detected, transcribing %d chunks", len(command_chunks))
 
                 audio = np.concatenate(command_chunks)
-                command = transcribe_command(audio, ctx.whisper_model, ctx.settings.sample_rate)
+                command = await transcribe_command(
+                    audio, ctx.settings.sample_rate, ctx.settings, ctx.http_client
+                )
 
                 if not command:
                     logger.warning("Empty transcription, returning to listening")
@@ -207,13 +220,13 @@ async def audio_ws(websocket: WebSocket):
 
                 # Send to agent container and get response
                 try:
-                    async with httpx.AsyncClient(timeout=ctx.settings.agent_timeout_s) as client:
-                        resp = await client.post(
-                            f"{ctx.settings.agent_url}chat",
-                            json={"message": command},
-                        )
-                        resp.raise_for_status()
-                        agent_response = resp.json().get("response", "")
+                    resp = await ctx.http_client.post(
+                        f"{ctx.settings.agent_url}chat",
+                        json={"message": command},
+                        timeout=ctx.settings.agent_timeout_s,
+                    )
+                    resp.raise_for_status()
+                    agent_response = resp.json().get("response", "")
                 except httpx.HTTPError as e:
                     logger.error("Agent request failed: %s", e)
                     agent_response = f"Error contacting agent: {e}"

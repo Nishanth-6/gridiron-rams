@@ -5,7 +5,6 @@ requires-python = ">=3.12"
 dependencies = [
     "openwakeword",
     "silero-vad",
-    "openai-whisper",
     "torch",
     "numpy",
     "fastapi",

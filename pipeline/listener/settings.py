@@ -16,6 +16,8 @@ class Settings(BaseSettings):
     pre_roll_s: float = 0.8
     silence_duration_s: float = 2.0
 
-    whisper_model: str = "base"
+    whisper_url: HttpUrl = HttpUrl("http://engines:8030")
+    whisper_timeout_s: float = 30.0
+    whisper_model_name: str = "whisper-trt-small"
 
     log_level: str = "INFO"
