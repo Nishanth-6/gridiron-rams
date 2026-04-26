@@ -25,6 +25,7 @@ import torch
 import tensorrt as trt
 from dataclasses import dataclass, field
 from typing import Optional
+from huggingface_hub import hf_hub_download
 from transformers import AutoTokenizer, AutoModelForCausalLM, AutoConfig
 from transformers.generation.streamers import BaseStreamer
 
@@ -82,6 +83,7 @@ Wrap output in [RESPONSE]...[\\RESPONSE]. Use {"error": "unsupported_command"} i
 """
 
 DATASET_FILE = "dataset_stream_new_model.jsonl"
+DATASET_REPO = "GridRams/Synthetic_Dataset"
 TRAIN_RATIO = 0.85  # must match GemmaTuning.py
 _MY_PID = os.getpid()
 from transformers import StoppingCriteria, StoppingCriteriaList
@@ -116,7 +118,23 @@ class TTFTStreamer(BaseStreamer):
 # ══════════════════════════════════════════════════════════════════════════════
 def load_val_set(path: str, n: Optional[int] = None):
     """Load JSONL and return the same 15 % val split used during training."""
-    with open(path) as f:
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    dataset_path = path
+    if not os.path.exists(dataset_path) and not os.path.isabs(path):
+        dataset_path = os.path.join(script_dir, path)
+
+    if not os.path.exists(dataset_path):
+        print(f"Dataset file not found: {path}")
+        print(f"Downloading {DATASET_REPO}/{DATASET_FILE}...")
+        dataset_path = hf_hub_download(
+            repo_id=DATASET_REPO,
+            filename=DATASET_FILE,
+            repo_type="dataset",
+            local_dir=script_dir,
+        )
+        print(f"Dataset downloaded to: {dataset_path}")
+
+    with open(dataset_path) as f:
         rows = [json.loads(l) for l in f if l.strip()]
 
     rng = random.Random(42)
