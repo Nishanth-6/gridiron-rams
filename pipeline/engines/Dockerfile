@@ -10,7 +10,11 @@ RUN apt-get update && apt-get install -y \
     libopenblas-dev \
     && rm -rf /var/lib/apt/lists/*
 
-COPY req.txt /tmp/requirements.txt
+# Build from this folder using the repo root as the build context:
+# docker build -f Dockerfile -t jetson-jp62_new ../..
+# `docker build .` from `pipeline/engines` will not work because Docker
+# cannot copy the sibling `Training/...` folders outside that local context.
+COPY pipeline/engines/req.txt /tmp/requirements.txt
 
 # Replace the old pip install with your working Jetson index:
 RUN pip3 install --no-cache-dir \
@@ -22,13 +26,15 @@ RUN pip3 install --no-cache-dir \
 
 RUN pip3 install --no-cache-dir -r /tmp/requirements.txt
 
-COPY . /project
-WORKDIR /project
+COPY pipeline/engines /project/pipeline/engines
+COPY Training/Gemma_model/TensorRt_Engine_Gemma /project/Training/Gemma_model/TensorRt_Engine_Gemma
+COPY Training/Whisper_check/TensorRt_Engine_Whisper /project/Training/Whisper_check/TensorRt_Engine_Whisper
+WORKDIR /project/pipeline/engines
 
 
 ENV PATH="/usr/src/tensorrt/bin:${PATH}"
 
-COPY start_servers.sh /usr/local/bin/start_servers.sh
+COPY pipeline/engines/start_servers.sh /usr/local/bin/start_servers.sh
 RUN chmod +x /usr/local/bin/start_servers.sh
 
 ENV PATH="/usr/src/tensorrt/bin:${PATH}"

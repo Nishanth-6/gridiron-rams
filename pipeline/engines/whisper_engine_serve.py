@@ -28,24 +28,29 @@ import torch
 import uvicorn
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from transformers import GenerationConfig, WhisperProcessor
+from config import (
+    DEFAULT_WHISPER_ENGINE_NAME,
+    SERVER_HOST,
+    WHISPER_DEFAULT_LANGUAGE,
+    WHISPER_DEFAULT_TASK,
+    WHISPER_ENGINE_ROOT,
+    WHISPER_MAX_NEW_TOKENS,
+    WHISPER_MODELS,
+    WHISPER_SERVER_PORT,
+)
 
-ENGINE_ROOT_DEFAULT = "/home/engines/WhisperEngine"
-DEFAULT_ENGINE = "small"
-MODEL_MAP = {
-    "tiny": "openai/whisper-tiny",
-    "small": "openai/whisper-small",
-    "medium": "openai/whisper-medium",
-    "large-v3": "openai/whisper-large-v3",
-}
+ENGINE_ROOT_DEFAULT = str(WHISPER_ENGINE_ROOT)
+DEFAULT_ENGINE = DEFAULT_WHISPER_ENGINE_NAME
+MODEL_MAP = dict(WHISPER_MODELS)
 
 
 @dataclass
 class RuntimeConfig:
     engine_root: str = ENGINE_ROOT_DEFAULT
     engine: str = DEFAULT_ENGINE
-    language: str = "english"
-    task: str = "transcribe"
-    max_new_tokens: int = 256
+    language: str = WHISPER_DEFAULT_LANGUAGE
+    task: str = WHISPER_DEFAULT_TASK
+    max_new_tokens: int = WHISPER_MAX_NEW_TOKENS
     model_id: Optional[str] = None
 
     @property
@@ -339,16 +344,16 @@ def _resolve_engine_name(engine_arg: str, engine_root: str) -> str:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Serve Whisper TensorRT engine via OpenAI-compatible API")
-    parser.add_argument("--host", default="0.0.0.0")
-    parser.add_argument("--port", type=int, default=8030)
+    parser.add_argument("--host", default=SERVER_HOST)
+    parser.add_argument("--port", type=int, default=WHISPER_SERVER_PORT)
     parser.add_argument("--workers", type=int, default=1)
 
     parser.add_argument("--engine-root", default=ENGINE_ROOT_DEFAULT)
     parser.add_argument("--engine", default=DEFAULT_ENGINE, help="Engine name under engine-root (e.g. tiny, small, medium, large-v3)")
     parser.add_argument("--model-id", default=None, help="Optional HF model ID override")
-    parser.add_argument("--language", default="english")
-    parser.add_argument("--task", default="transcribe", choices=["transcribe", "translate"])
-    parser.add_argument("--max-new-tokens", type=int, default=256)
+    parser.add_argument("--language", default=WHISPER_DEFAULT_LANGUAGE)
+    parser.add_argument("--task", default=WHISPER_DEFAULT_TASK, choices=["transcribe", "translate"])
+    parser.add_argument("--max-new-tokens", type=int, default=WHISPER_MAX_NEW_TOKENS)
     parser.add_argument("--list-engines", action="store_true")
 
     args = parser.parse_args()

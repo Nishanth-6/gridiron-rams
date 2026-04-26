@@ -13,17 +13,33 @@ Usage:
 """
 
 import argparse
+import importlib.util
 import json
 import re
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Optional
 
 import requests
 
+
+def _load_shared_config():
+    shared_path = (
+        Path(__file__).resolve().parents[1] / "pipeline" / "engines" / "config.py"
+    )
+    spec = importlib.util.spec_from_file_location("shared_engine_config", shared_path)
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+    return module
+
+
+SHARED_CONFIG = _load_shared_config()
+
 # ── Config ────────────────────────────────────────────────────────────────────
-DEFAULT_URL = "http://localhost:8020"
-MODEL_NAME = "gridiron-rams-gemma"
+DEFAULT_URL = f"http://localhost:{SHARED_CONFIG.GEMMA_SERVER_PORT}"
+MODEL_NAME = SHARED_CONFIG.GEMMA_MODEL_NAME
 
 
 # ── Test cases (same as test_gemma_trt.py) ────────────────────────────────────

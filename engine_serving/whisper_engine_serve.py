@@ -14,6 +14,7 @@ Dependencies:
 
 import argparse
 import io
+import importlib.util
 import os
 import time
 import uuid
@@ -29,23 +30,32 @@ import uvicorn
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from transformers import GenerationConfig, WhisperProcessor
 
-ENGINE_ROOT_DEFAULT = "/home/engines/WhisperEngine"
-DEFAULT_ENGINE = "small"
-MODEL_MAP = {
-    "tiny": "openai/whisper-tiny",
-    "small": "openai/whisper-small",
-    "medium": "openai/whisper-medium",
-    "large-v3": "openai/whisper-large-v3",
-}
+
+def _load_shared_config():
+    shared_path = (
+        Path(__file__).resolve().parents[1] / "pipeline" / "engines" / "config.py"
+    )
+    spec = importlib.util.spec_from_file_location("shared_engine_config", shared_path)
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+    return module
+
+
+SHARED_CONFIG = _load_shared_config()
+
+ENGINE_ROOT_DEFAULT = str(SHARED_CONFIG.WHISPER_ENGINE_ROOT)
+DEFAULT_ENGINE = SHARED_CONFIG.DEFAULT_WHISPER_ENGINE_NAME
+MODEL_MAP = dict(SHARED_CONFIG.WHISPER_MODELS)
 
 
 @dataclass
 class RuntimeConfig:
     engine_root: str = ENGINE_ROOT_DEFAULT
     engine: str = DEFAULT_ENGINE
-    language: str = "english"
-    task: str = "transcribe"
-    max_new_tokens: int = 256
+    language: str = SHARED_CONFIG.WHISPER_DEFAULT_LANGUAGE
+    task: str = SHARED_CONFIG.WHISPER_DEFAULT_TASK
+    max_new_tokens: int = SHARED_CONFIG.WHISPER_MAX_NEW_TOKENS
     model_id: Optional[str] = None
 
     @property
@@ -339,16 +349,16 @@ def _resolve_engine_name(engine_arg: str, engine_root: str) -> str:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Serve Whisper TensorRT engine via OpenAI-compatible API")
-    parser.add_argument("--host", default="0.0.0.0")
-    parser.add_argument("--port", type=int, default=8030)
+    parser.add_argument("--host", default=SHARED_CONFIG.SERVER_HOST)
+    parser.add_argument("--port", type=int, default=SHARED_CONFIG.WHISPER_SERVER_PORT)
     parser.add_argument("--workers", type=int, default=1)
 
     parser.add_argument("--engine-root", default=ENGINE_ROOT_DEFAULT)
     parser.add_argument("--engine", default=DEFAULT_ENGINE, help="Engine name under engine-root (e.g. tiny, small, medium, large-v3)")
     parser.add_argument("--model-id", default=None, help="Optional HF model ID override")
-    parser.add_argument("--language", default="english")
-    parser.add_argument("--task", default="transcribe", choices=["transcribe", "translate"])
-    parser.add_argument("--max-new-tokens", type=int, default=256)
+    parser.add_argument("--language", default=SHARED_CONFIG.WHISPER_DEFAULT_LANGUAGE)
+    parser.add_argument("--task", default=SHARED_CONFIG.WHISPER_DEFAULT_TASK, choices=["transcribe", "translate"])
+    parser.add_argument("--max-new-tokens", type=int, default=SHARED_CONFIG.WHISPER_MAX_NEW_TOKENS)
     parser.add_argument("--list-engines", action="store_true")
 
     args = parser.parse_args()

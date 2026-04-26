@@ -15,6 +15,7 @@ Usage:
 """
 
 import argparse
+import importlib.util
 import itertools
 import json
 import time
@@ -24,8 +25,22 @@ from typing import Optional
 
 import requests
 
-DEFAULT_URL = "http://localhost:8030"
-DEFAULT_MODEL = "whisper-trt-large-v3"
+
+def _load_shared_config():
+    shared_path = (
+        Path(__file__).resolve().parents[1] / "pipeline" / "engines" / "config.py"
+    )
+    spec = importlib.util.spec_from_file_location("shared_engine_config", shared_path)
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+    return module
+
+
+SHARED_CONFIG = _load_shared_config()
+
+DEFAULT_URL = f"http://localhost:{SHARED_CONFIG.WHISPER_SERVER_PORT}"
+DEFAULT_MODEL = f"whisper-trt-{SHARED_CONFIG.DEFAULT_WHISPER_ENGINE_NAME}"
 SUPPORTED_EXTS = {".wav", ".mp3", ".flac", ".m4a", ".ogg"}
 
 # Match whisper_jetson_benchmark.py dataset presets.
