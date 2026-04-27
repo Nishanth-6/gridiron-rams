@@ -25,8 +25,8 @@ OpenAI client example:
     print(resp.choices[0].message.content)
 """
 
-import argparse
 import json
+import logging
 import re
 import time
 import uuid
@@ -34,34 +34,26 @@ from contextlib import asynccontextmanager
 from typing import List, Optional
 import tensorrt as trt
 import torch
-import uvicorn
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from transformers import AutoTokenizer
-from config import (
-    GEMMA_ENGINE_PATH,
-    GEMMA_MAX_OUTPUT_TOKENS,
-    GEMMA_MODEL_DIR,
-    GEMMA_MODEL_NAME,
-    GEMMA_SERVER_PORT,
-    GEMMA_SYSTEM_PROMPT,
-    SERVER_HOST,
-)
+from config import settings
+from prompts import GEMMA_SYSTEM_PROMPT
 
-MODEL_DIR = str(GEMMA_MODEL_DIR)
-ENGINE_PATH = str(GEMMA_ENGINE_PATH)
-MAX_OUTPUT_TOKENS_INFERENCE = GEMMA_MAX_OUTPUT_TOKENS  # max new tokens during trtexec --testTime
-SYSTEM_PROMPT = GEMMA_SYSTEM_PROMPT
-MODEL_NAME = GEMMA_MODEL_NAME
+logger = logging.getLogger("gemma")
+
+MODEL_DIR = str(settings.gemma_model_dir)
+ENGINE_PATH = str(settings.gemma_engine_path)
+MAX_OUTPUT_TOKENS_INFERENCE = settings.gemma_max_output_tokens
+MODEL_NAME = settings.gemma_model_name
 
 class GemmaEngine:
     def __init__(self, engine_path: str, tokenizer):
         self.tokenizer = tokenizer
         self.stream = torch.cuda.Stream()
 
-        logger = trt.Logger(trt.Logger.WARNING)
-        runtime = trt.Runtime(logger)
+        trt_logger = trt.Logger(trt.Logger.WARNING)
+        runtime = trt.Runtime(trt_logger)
         with open(engine_path, "rb") as f:
             self.engine = runtime.deserialize_cuda_engine(f.read())
         self.context = self.engine.create_execution_context()
@@ -81,10 +73,9 @@ class GemmaEngine:
             self.vocab_size = int(logits_shape[-1])
             # Dummy buffer — TRT requires non-null address even for 0-length tensors
             self._kv_dummy = torch.zeros(1, dtype=torch.float32, device="cuda")
-            print(
-                f"✓ KV-cache engine: {self.n_kv_layers} layers, "
-                f"kv_heads={self.num_kv_heads}, head_dim={self.head_dim}, "
-                f"vocab={self.vocab_size}"
+            logger.info(
+                "KV-cache engine: %d layers, kv_heads=%d, head_dim=%d, vocab=%d",
+                self.n_kv_layers, self.num_kv_heads, self.head_dim, self.vocab_size,
             )
         else:
             self.input_name = self.output_name = None
@@ -96,9 +87,9 @@ class GemmaEngine:
                     self.output_name = name
             shape = self.engine.get_tensor_shape(self.output_name)
             self.vocab_size = int(shape[-1])
-            print(
-                f"✓ Legacy engine  input='{self.input_name}'  "
-                f"output='{self.output_name}'  vocab={self.vocab_size}"
+            logger.info(
+                "Legacy engine input='%s' output='%s' vocab=%d",
+                self.input_name, self.output_name, self.vocab_size,
             )
 
     def _forward_legacy(self, ids_gpu: torch.Tensor) -> torch.Tensor:
@@ -123,13 +114,13 @@ class GemmaEngine:
 
         self.context.set_input_shape("input_ids", (1, seq_len))
         self.context.set_tensor_address("input_ids", input_ids.data_ptr())
-        # ▼▼▼ ADD THIS BLOCK ▼▼▼
+
         full_seq_len        = past_len + seq_len
         attention_mask      = torch.ones((1, full_seq_len), dtype=torch.int64, device="cuda")
         self._attn_mask_buf = attention_mask   # keep alive until synchronize()
         self.context.set_input_shape("attention_mask", (1, full_seq_len))
         self.context.set_tensor_address("attention_mask", attention_mask.data_ptr())
-        # ▲▲▲ END ADD ▲▲▲
+
         dummy_addr = self._kv_dummy.data_ptr()
         for i in range(self.n_kv_layers):
             k, v = past_kv[i * 2], past_kv[i * 2 + 1]
@@ -246,19 +237,19 @@ _tokenizer = None
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global _engine, _tokenizer
-    print("[serve] Loading tokenizer...")
+    logger.info("Loading tokenizer...")
     _tokenizer = AutoTokenizer.from_pretrained(MODEL_DIR)
     if _tokenizer.pad_token is None:
         _tokenizer.pad_token = _tokenizer.eos_token
 
-    print("[serve] Loading TRT engine...")
+    logger.info("Loading TRT engine...")
     _engine = GemmaEngine(ENGINE_PATH, _tokenizer)
 
     # Warmup — avoids cold-start latency on first real request
-    print("[serve] Warming up engine...")
+    logger.info("Warming up engine...")
     _d = _tokenizer("warmup", return_tensors="pt")
     _engine.generate_timed(_d["input_ids"], max_new_tokens=8)
-    print("[serve] Ready.\n")
+    logger.info("Ready.")
     yield
 
 
@@ -311,7 +302,7 @@ def _infer(user_cmd: str, max_new_tokens: int) -> tuple[str, dict, float]:
     run TRT inference, return (raw_text, parsed_json, latency_ms).
     """
     prompt = (
-        f"<start_of_turn>user\n{SYSTEM_PROMPT}\n{user_cmd}<end_of_turn>\n"
+        f"<start_of_turn>user\n{GEMMA_SYSTEM_PROMPT}\n{user_cmd}<end_of_turn>\n"
         f"<start_of_turn>model\n"
     )
     inputs = _tokenizer(prompt, return_tensors="pt", add_special_tokens=True)
@@ -406,7 +397,7 @@ async def completions(req: CompletionRequest):
     if _engine is None:
         raise HTTPException(status_code=503, detail="Engine not loaded")
 
-    raw, parsed, ms = _infer(req.prompt, req.max_tokens or MAX_OUTPUT_TOKENS_INFERENCE)
+    raw, _, ms = _infer(req.prompt, req.max_tokens or MAX_OUTPUT_TOKENS_INFERENCE)
 
     return {
         "id": f"cmpl-{uuid.uuid4().hex[:8]}",
@@ -423,22 +414,3 @@ async def completions(req: CompletionRequest):
         "usage": _usage(req.prompt, raw),
         "x_latency_ms": round(ms, 1),
     }
-
-
-# ── CLI entry-point ───────────────────────────────────────────────────────────
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--host", default=SERVER_HOST)
-    parser.add_argument("--port", type=int, default=GEMMA_SERVER_PORT)
-    parser.add_argument(
-        "--workers", type=int, default=1
-    )  # keep 1 — GPU is not thread-safe
-    args = parser.parse_args()
-
-    uvicorn.run(
-        "gemma_engine_serve:app",
-        host=args.host,
-        port=args.port,
-        workers=args.workers,
-        log_level="info",
-    )

@@ -128,3 +128,4 @@ zipp==1.0.0
 fastapi
 uvicorn
 python-multipart
+pydantic-settings

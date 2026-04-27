@@ -34,9 +34,4 @@ WORKDIR /project/pipeline/engines
 
 ENV PATH="/usr/src/tensorrt/bin:${PATH}"
 
-COPY pipeline/engines/start_servers.sh /usr/local/bin/start_servers.sh
-RUN chmod +x /usr/local/bin/start_servers.sh
-
-ENV PATH="/usr/src/tensorrt/bin:${PATH}"
-
-CMD ["/usr/local/bin/start_servers.sh"]
+CMD ["python3", "/project/pipeline/engines/start_servers.py"]

@@ -12,11 +12,9 @@ Dependencies:
     pip install fastapi uvicorn soundfile transformers
 """
 
-import argparse
 import io
-import os
+import logging
 import time
-import uuid
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -25,33 +23,31 @@ from typing import Optional, Tuple
 import numpy as np
 import soundfile as sf
 import torch
-import uvicorn
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from transformers import GenerationConfig, WhisperProcessor
-from config import (
-    DEFAULT_WHISPER_ENGINE_NAME,
-    SERVER_HOST,
-    WHISPER_DEFAULT_LANGUAGE,
-    WHISPER_DEFAULT_TASK,
-    WHISPER_ENGINE_ROOT,
-    WHISPER_MAX_NEW_TOKENS,
-    WHISPER_MODELS,
-    WHISPER_SERVER_PORT,
-)
+from config import WHISPER_MODELS, settings
 
-ENGINE_ROOT_DEFAULT = str(WHISPER_ENGINE_ROOT)
-DEFAULT_ENGINE = DEFAULT_WHISPER_ENGINE_NAME
-MODEL_MAP = dict(WHISPER_MODELS)
+logger = logging.getLogger("whisper")
 
 
 @dataclass
 class RuntimeConfig:
-    engine_root: str = ENGINE_ROOT_DEFAULT
-    engine: str = DEFAULT_ENGINE
-    language: str = WHISPER_DEFAULT_LANGUAGE
-    task: str = WHISPER_DEFAULT_TASK
-    max_new_tokens: int = WHISPER_MAX_NEW_TOKENS
+    engine_root: str = ""
+    engine: str = ""
+    language: str = ""
+    task: str = ""
+    max_new_tokens: int = 0
     model_id: Optional[str] = None
+
+    @classmethod
+    def from_settings(cls) -> "RuntimeConfig":
+        return cls(
+            engine_root=str(settings.whisper_engine_root),
+            engine=settings.whisper_engine,
+            language=settings.whisper_language,
+            task=settings.whisper_task,
+            max_new_tokens=settings.whisper_max_new_tokens,
+        )
 
     @property
     def engine_dir(self) -> Path:
@@ -61,7 +57,7 @@ class RuntimeConfig:
     def hf_model_id(self) -> str:
         if self.model_id:
             return self.model_id
-        return MODEL_MAP.get(self.engine, f"openai/whisper-{self.engine}")
+        return WHISPER_MODELS.get(self.engine, f"openai/whisper-{self.engine}")
 
     @property
     def served_model_name(self) -> str:
@@ -88,7 +84,7 @@ class _TRTEngine:
         if not engine_path.exists():
             raise FileNotFoundError(f"Missing TensorRT engine file: {engine_path}")
 
-        print(f"[serve] Loading {engine_path} ...")
+        logger.info("Loading %s ...", engine_path)
         with open(engine_path, "rb") as f:
             self.engine = runtime.deserialize_cuda_engine(f.read())
         self.context = self.engine.create_execution_context()
@@ -143,8 +139,8 @@ class WhisperTRT:
         self.device = device
         self.max_new_tokens = max_new_tokens
 
-        logger = trt.Logger(trt.Logger.WARNING)
-        runtime = trt.Runtime(logger)
+        trt_logger = trt.Logger(trt.Logger.WARNING)
+        runtime = trt.Runtime(trt_logger)
 
         self._enc = _TRTEngine(engine_dir / "encoder.trt", trt, runtime)
         self._dec = _TRTEngine(engine_dir / "decoder.trt", trt, runtime)
@@ -159,7 +155,7 @@ class WhisperTRT:
         self._begin_suppress_tokens = list(gen_cfg.begin_suppress_tokens or [])
         self._no_ts_id = gen_cfg.no_timestamps_token_id
 
-        print(f"[serve] Whisper TRT ready. prefix={self._prefix}")
+        logger.info("Whisper TRT ready. prefix=%s", self._prefix)
 
     def transcribe(self, audio_array: np.ndarray, sampling_rate: int) -> Tuple[str, float, int]:
         torch.cuda.synchronize(self.device)
@@ -209,7 +205,7 @@ class WhisperTRT:
         return text, latency_s, n_tokens
 
 
-_runtime_cfg = RuntimeConfig()
+_runtime_cfg = RuntimeConfig.from_settings()
 _runner: Optional[WhisperTRT] = None
 _processor: Optional[WhisperProcessor] = None
 
@@ -221,10 +217,10 @@ async def lifespan(app: FastAPI):
     if not torch.cuda.is_available():
         raise RuntimeError("CUDA is not available. Whisper TRT server requires a CUDA device.")
 
-    print(f"[serve] Engine root: {_runtime_cfg.engine_root}")
-    print(f"[serve] Engine name: {_runtime_cfg.engine}")
-    print(f"[serve] Engine dir : {_runtime_cfg.engine_dir}")
-    print(f"[serve] HF model   : {_runtime_cfg.hf_model_id}")
+    logger.info("Engine root: %s", _runtime_cfg.engine_root)
+    logger.info("Engine name: %s", _runtime_cfg.engine)
+    logger.info("Engine dir : %s", _runtime_cfg.engine_dir)
+    logger.info("HF model   : %s", _runtime_cfg.hf_model_id)
 
     if not _runtime_cfg.engine_dir.exists():
         raise RuntimeError(f"Engine directory does not exist: {_runtime_cfg.engine_dir}")
@@ -243,7 +239,7 @@ async def lifespan(app: FastAPI):
     warmup_audio = np.zeros(16000, dtype=np.float32)
     _runner.transcribe(warmup_audio, 16000)
 
-    print("[serve] Ready.")
+    logger.info("Ready.")
     yield
 
 
@@ -312,89 +308,3 @@ async def health():
         "engine_dir": str(_runtime_cfg.engine_dir),
         "model": _runtime_cfg.served_model_name,
     }
-
-
-def _available_engines(engine_root: str) -> list:
-    root = Path(engine_root)
-    if not root.exists():
-        return []
-
-    out = []
-    for p in sorted(root.iterdir()):
-        if not p.is_dir():
-            continue
-        if (p / "encoder.trt").exists() and (p / "decoder.trt").exists():
-            out.append(p.name)
-    return out
-
-
-def _resolve_engine_name(engine_arg: str, engine_root: str) -> str:
-    p = Path(engine_arg)
-    if p.is_absolute():
-        return p.name
-
-    if os.path.sep in engine_arg:
-        return Path(engine_arg).name
-
-    if Path(engine_root, engine_arg).exists():
-        return engine_arg
-
-    return engine_arg
-
-
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Serve Whisper TensorRT engine via OpenAI-compatible API")
-    parser.add_argument("--host", default=SERVER_HOST)
-    parser.add_argument("--port", type=int, default=WHISPER_SERVER_PORT)
-    parser.add_argument("--workers", type=int, default=1)
-
-    parser.add_argument("--engine-root", default=ENGINE_ROOT_DEFAULT)
-    parser.add_argument("--engine", default=DEFAULT_ENGINE, help="Engine name under engine-root (e.g. tiny, small, medium, large-v3)")
-    parser.add_argument("--model-id", default=None, help="Optional HF model ID override")
-    parser.add_argument("--language", default=WHISPER_DEFAULT_LANGUAGE)
-    parser.add_argument("--task", default=WHISPER_DEFAULT_TASK, choices=["transcribe", "translate"])
-    parser.add_argument("--max-new-tokens", type=int, default=WHISPER_MAX_NEW_TOKENS)
-    parser.add_argument("--list-engines", action="store_true")
-
-    args = parser.parse_args()
-
-    engines = _available_engines(args.engine_root)
-    if args.list_engines:
-        if engines:
-            print("Available engines:")
-            for e in engines:
-                print(f"  - {e}")
-        else:
-            print(f"No valid engines found in {args.engine_root}")
-        raise SystemExit(0)
-
-    resolved_engine = _resolve_engine_name(args.engine, args.engine_root)
-    selected_dir = Path(args.engine_root) / resolved_engine
-
-    if not selected_dir.exists():
-        raise SystemExit(
-            f"Engine directory not found: {selected_dir}\n"
-            f"Hint: run with --list-engines to view valid choices."
-        )
-
-    _runtime_cfg = RuntimeConfig(
-        engine_root=args.engine_root,
-        engine=resolved_engine,
-        language=args.language,
-        task=args.task,
-        max_new_tokens=args.max_new_tokens,
-        model_id=args.model_id,
-    )
-
-    print(
-        f"[serve] Starting Whisper server on {args.host}:{args.port} "
-        f"with engine '{_runtime_cfg.engine}'"
-    )
-
-    uvicorn.run(
-        app,
-        host=args.host,
-        port=args.port,
-        workers=args.workers,
-        log_level="info",
-    )
