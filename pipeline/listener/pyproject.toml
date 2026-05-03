@@ -4,8 +4,6 @@ version = "0.1.0"
 requires-python = ">=3.12"
 dependencies = [
     "openwakeword",
-    "silero-vad",
-    "torch",
     "numpy",
     "fastapi",
     "uvicorn[standard]",
@@ -14,6 +12,3 @@ dependencies = [
     "pydantic-settings",
     "soundfile",
 ]
-
-[tool.uv]
-extra-index-url = ["https://download.pytorch.org/whl/cpu"]
