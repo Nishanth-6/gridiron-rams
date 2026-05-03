@@ -215,13 +215,19 @@ async function start() {
   ws = new WebSocket(`${proto}//${location.host}/ws/audio`);
   ws.binaryType = "arraybuffer";
 
-  ws.onopen = () => setStatus("listening", "Listening for &ldquo;Hey Jarvis&rdquo;...");
+  ws.onopen = () => setStatus("listening", "Connecting...");
   ws.onclose = () => {
     if (active) setStatus("error", "Connection lost");
   };
   ws.onmessage = (e) => {
     const msg = JSON.parse(e.data);
     switch (msg.event) {
+      case "warming_up":
+        setStatus("listening", "Calibrating ambient noise...");
+        break;
+      case "listening":
+        setStatus("listening", "Listening for &ldquo;Hey Jarvis&rdquo;...");
+        break;
       case "wake_word_detected":
         setStatus("detected", "Wake word detected — listening to command...");
         break;
