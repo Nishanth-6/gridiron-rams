@@ -37,7 +37,7 @@ import torch
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 from transformers import AutoTokenizer
-from config import settings
+from settings import settings
 from prompts import GEMMA_SYSTEM_PROMPT
 
 logger = logging.getLogger("gemma")

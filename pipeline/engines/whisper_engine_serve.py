@@ -25,7 +25,7 @@ import soundfile as sf
 import torch
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from transformers import GenerationConfig, WhisperProcessor
-from config import WHISPER_MODELS, settings
+from settings import WHISPER_MODELS, settings
 
 logger = logging.getLogger("whisper")
 

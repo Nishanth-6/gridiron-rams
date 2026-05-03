@@ -11,12 +11,10 @@ RUN apt-get update && apt-get install -y \
     && rm -rf /var/lib/apt/lists/*
 
 # Build from this folder using the repo root as the build context:
-# docker build -f Dockerfile -t jetson-jp62_new ../..
-# `docker build .` from `pipeline/engines` will not work because Docker
-# cannot copy the sibling `Training/...` folders outside that local context.
+#   docker build -f pipeline/engines/Dockerfile -t pipeline-engines .
+# (compose handles this — see docker-compose.yml `engines.build`).
 COPY pipeline/engines/req.txt /tmp/requirements.txt
 
-# Replace the old pip install with your working Jetson index:
 RUN pip3 install --no-cache-dir \
     torch==2.8.0 \
     torchvision==0.23.0 \
@@ -27,11 +25,10 @@ RUN pip3 install --no-cache-dir \
 RUN pip3 install --no-cache-dir -r /tmp/requirements.txt
 
 COPY pipeline/engines /project/pipeline/engines
-COPY Training/Gemma_model/TensorRt_Engine_Gemma /project/Training/Gemma_model/TensorRt_Engine_Gemma
-COPY Training/Whisper_check/TensorRt_Engine_Whisper /project/Training/Whisper_check/TensorRt_Engine_Whisper
 WORKDIR /project/pipeline/engines
 
-
 ENV PATH="/usr/src/tensorrt/bin:${PATH}"
+# Make ``settings`` and ``prompts`` importable from the build/ subdirs.
+ENV PYTHONPATH="/project/pipeline/engines"
 
 CMD ["python3", "/project/pipeline/engines/start_servers.py"]

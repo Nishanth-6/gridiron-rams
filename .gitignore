@@ -216,3 +216,18 @@ __marimo__/
 .streamlit/secrets.toml
 *.json
 *.jsonl
+# Built TensorRT engines (output of make engines)
+/engines/
+
+# Re-include the engine *build* sources — the generic Python `build/` rule
+# above would otherwise hide them.
+!pipeline/engines/build/
+!pipeline/engines/build/**
+
+# Transient build artifacts inside the build dirs (ONNX exports get cleaned
+# up by build_engine.py --cleanup, but keep the dirs out of git regardless)
+pipeline/engines/build/*/onnx/
+
+# Per-machine engine metadata written by the build (re-excluded from the
+# build/ allowlist above)
+pipeline/engines/build/gemma/gemma_thor_meta.json

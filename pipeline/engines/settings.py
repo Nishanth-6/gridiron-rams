@@ -1,16 +1,17 @@
-"""Shared engine configuration loaded from env vars and pipeline/.env."""
+"""Shared engine configuration.
 
-from __future__ import annotations
+All values come from environment variables (prefix ``GRIDIRON_``). Inside
+Docker the variables are injected by ``docker-compose.yml``. For local
+development, point ``GRIDIRON_ENV_FILE`` at a dotenv file to load them.
+"""
 
+import os
 from pathlib import Path
 from typing import Optional
 
 from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-
-THIS_DIR = Path(__file__).resolve().parent
-REPO_ROOT = THIS_DIR.parents[1]
 
 WHISPER_MODELS = {
     "tiny": "openai/whisper-tiny",
@@ -19,22 +20,17 @@ WHISPER_MODELS = {
     "large-v3": "openai/whisper-large-v3",
 }
 
-GEMMA_BUILD_DIR = REPO_ROOT / "Training" / "Gemma_model" / "TensorRt_Engine_Gemma"
-WHISPER_BUILD_DIR = REPO_ROOT / "Training" / "Whisper_check" / "TensorRt_Engine_Whisper"
-GEMMA_BUILD_SCRIPT = GEMMA_BUILD_DIR / "build.sh"
-WHISPER_BUILD_SCRIPT = WHISPER_BUILD_DIR / "build.sh"
-
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_prefix="GRIDIRON_",
-        env_file=str(REPO_ROOT / "pipeline" / ".env"),
+        env_file=os.environ.get("GRIDIRON_ENV_FILE"),
         env_file_encoding="utf-8",
         extra="ignore",
     )
 
     engine_python: str = "python3"
-    engine_root: Path = Path("/home/engines")
+    engine_root: Path = Path("/engines")
 
     gemma_model_repo: str = "GridRams/gemma-270m-ha-full-ft_new-model_new"
     gemma_model_dir: Optional[Path] = None

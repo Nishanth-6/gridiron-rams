@@ -5,19 +5,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import os
-import subprocess
 import sys
 
 import uvicorn
 
-from config import (
-    GEMMA_BUILD_DIR,
-    GEMMA_BUILD_SCRIPT,
-    WHISPER_BUILD_DIR,
-    WHISPER_BUILD_SCRIPT,
-    settings,
-)
+from settings import settings
 
 logging.basicConfig(
     level=logging.INFO,
@@ -27,25 +19,23 @@ logging.basicConfig(
 logger = logging.getLogger("startup")
 
 
-def ensure_gemma_ready() -> None:
+class EnginesMissing(RuntimeError):
+    """Raised when required TRT artifacts are not present on disk."""
+
+
+def check_gemma_ready() -> None:
     if settings.gemma_model_dir.is_dir() and settings.gemma_engine_path.is_file():
         logger.info("Gemma artifacts found at %s", settings.gemma_engine_path)
         return
 
-    logger.info("Gemma artifacts missing. Running build: %s", GEMMA_BUILD_SCRIPT)
-    subprocess.run(
-        ["bash", str(GEMMA_BUILD_SCRIPT)],
-        cwd=GEMMA_BUILD_DIR,
-        env={**os.environ, "PYTHON": settings.engine_python},
-        check=True,
+    raise EnginesMissing(
+        f"Gemma artifacts missing (expected {settings.gemma_engine_path} "
+        f"and model dir {settings.gemma_model_dir}). "
+        "Run `make gemma` from the repo root to build them."
     )
 
-    if not (settings.gemma_model_dir.is_dir() and settings.gemma_engine_path.is_file()):
-        logger.error("Gemma artifacts still missing after build (expected %s)", settings.gemma_engine_path)
-        sys.exit(1)
 
-
-def ensure_whisper_ready() -> None:
+def check_whisper_ready() -> None:
     engine_name = settings.whisper_engine
     engine_dir = settings.whisper_engine_dir()
     encoder = engine_dir / "encoder.trt"
@@ -55,17 +45,11 @@ def ensure_whisper_ready() -> None:
         logger.info("Whisper artifacts found for '%s' at %s", engine_name, engine_dir)
         return
 
-    logger.info("Whisper artifacts missing for '%s'. Running build: %s", engine_name, WHISPER_BUILD_SCRIPT)
-    subprocess.run(
-        ["bash", str(WHISPER_BUILD_SCRIPT), "--models", engine_name],
-        cwd=WHISPER_BUILD_DIR,
-        env={**os.environ, "PYTHON": settings.engine_python},
-        check=True,
+    raise EnginesMissing(
+        f"Whisper artifacts missing for '{engine_name}' (expected {encoder} "
+        f"and {decoder}). "
+        f"Run `make whisper ARGS='--models {engine_name}'` from the repo root."
     )
-
-    if not (encoder.is_file() and decoder.is_file()):
-        logger.error("Whisper artifacts still missing after build (expected %s)", encoder)
-        sys.exit(1)
 
 
 async def serve_all() -> None:
@@ -92,8 +76,12 @@ async def serve_all() -> None:
 
 
 def main() -> None:
-    ensure_gemma_ready()
-    ensure_whisper_ready()
+    try:
+        check_gemma_ready()
+        check_whisper_ready()
+    except EnginesMissing as e:
+        logger.error("%s", e)
+        sys.exit(1)
     asyncio.run(serve_all())
 
 
