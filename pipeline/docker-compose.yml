@@ -42,6 +42,7 @@ services:
       - NVIDIA_DRIVER_CAPABILITIES=all
       - HUGGINGFACE_HUB_TOKEN=${HF_TOKEN:-}
     volumes:
+      - ./engines:/project/pipeline/engines
       - ../engines:/engines
     ports:
       - "8020:8020"

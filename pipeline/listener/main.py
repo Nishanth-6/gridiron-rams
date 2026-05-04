@@ -3,6 +3,7 @@ import enum
 import io
 import logging
 import math
+import time
 from collections import deque
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -324,6 +325,7 @@ async def audio_ws(websocket: WebSocket):
                 logger.info("Silence detected, transcribing %d chunks", len(command_chunks))
 
                 audio = np.concatenate(command_chunks)
+                pipeline_start = time.perf_counter()
                 command = await transcribe_command(
                     audio, ctx.settings.sample_rate, ctx.settings, ctx.http_client
                 )
@@ -354,6 +356,9 @@ async def audio_ws(websocket: WebSocket):
                 except httpx.HTTPError as e:
                     logger.error("Agent request failed: %s", e)
                     agent_response = f"Error contacting agent: {e}"
+
+                pipeline_elapsed = time.perf_counter() - pipeline_start
+                logger.info("Pipeline end-to-end (whisper -> agent): %.3fs", pipeline_elapsed)
 
                 # Send the agent response back to the frontend
                 await websocket.send_json({

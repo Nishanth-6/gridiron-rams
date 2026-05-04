@@ -27,13 +27,9 @@ WHISPER_BUILD_CT := /project/pipeline/engines/build/whisper
 #   make whisper WHISPER_MODELS=all
 WHISPER_MODELS ?= small
 
-# Run a one-shot command in the engines image. Bind-mounts the host
-# pipeline/engines/ tree so edits to build scripts don't require rebuilding
-# the image. Engine outputs persist on the host via the engines volume
-# already wired into docker-compose.yml.
-ENGINES_RUN = cd $(PIPELINE_DIR) && $(COMPOSE) run --rm --no-deps \
-    -v $(CURDIR)/pipeline/engines:/project/pipeline/engines \
-    engines bash -c
+# Run a one-shot command in the engines image. The engines source tree and
+# engine outputs are both bind-mounted via docker-compose.yml.
+ENGINES_RUN = cd $(PIPELINE_DIR) && $(COMPOSE) run --rm --no-deps engines bash -c
 
 .PHONY: help engines gemma whisper engines-image up down logs
 

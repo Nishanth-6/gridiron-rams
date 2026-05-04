@@ -17,7 +17,6 @@ COPY pipeline/engines/req.thor.txt /tmp/requirements.txt
 
 RUN pip install --no-cache-dir -r /tmp/requirements.txt
 
-COPY pipeline/engines /project/pipeline/engines
 WORKDIR /project/pipeline/engines
 
 ENV PATH="/usr/src/tensorrt/bin:${PATH}"

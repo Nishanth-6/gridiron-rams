@@ -24,7 +24,6 @@ RUN pip3 install --no-cache-dir \
 
 RUN pip3 install --no-cache-dir -r /tmp/requirements.txt
 
-COPY pipeline/engines /project/pipeline/engines
 WORKDIR /project/pipeline/engines
 
 ENV PATH="/usr/src/tensorrt/bin:${PATH}"
