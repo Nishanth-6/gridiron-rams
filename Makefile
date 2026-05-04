@@ -3,6 +3,21 @@ SHELL := /usr/bin/env bash
 PIPELINE_DIR := pipeline
 COMPOSE      := docker compose
 
+# Target platform for the engines container. Override per-device:
+#   make engines-image PLATFORM=thor
+#   make up PLATFORM=thor
+# Supported: jetson (default, l4t-jetpack r36.4.0), thor (NGC pytorch:25.08-py3).
+PLATFORM ?= jetson
+
+ifeq ($(PLATFORM),thor)
+ENGINE_DOCKERFILE := pipeline/engines/Dockerfile.thor
+else ifeq ($(PLATFORM),jetson)
+ENGINE_DOCKERFILE := pipeline/engines/Dockerfile
+else
+$(error Unknown PLATFORM '$(PLATFORM)' — expected 'jetson' or 'thor')
+endif
+export ENGINE_DOCKERFILE
+
 GEMMA_BUILD_CT   := /project/pipeline/engines/build/gemma
 WHISPER_BUILD_CT := /project/pipeline/engines/build/whisper
 
@@ -31,6 +46,10 @@ help:
 	@echo "  up             Run the pipeline (docker compose up)"
 	@echo "  down           Stop the pipeline (docker compose down)"
 	@echo "  logs           Tail pipeline logs"
+	@echo ""
+	@echo "Platform is controlled by PLATFORM (default: jetson). For AGX Thor:"
+	@echo "  make engines-image PLATFORM=thor"
+	@echo "  make up PLATFORM=thor"
 	@echo ""
 	@echo "Whisper sizes are controlled by WHISPER_MODELS (default: tiny):"
 	@echo "  make whisper WHISPER_MODELS=\"tiny small\""

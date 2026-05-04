@@ -1,0 +1,16 @@
+# AGX Thor variant. For Jetson (Orin/Nano) see ./req.txt.
+# NGC pytorch:25.08-py3 already provides:
+#   torch, torchvision, torchaudio, torch-tensorrt, tensorrt,
+#   numpy, scipy, pandas, pyarrow, protobuf, sympy, packaging,
+#   pillow, requests, tqdm, networkx, jinja2, filelock, fsspec, typing_extensions
+# Loose pins so pip layers cleanly on top of NGC's pinned stack.
+fastapi
+uvicorn
+python-multipart
+pydantic-settings
+transformers
+huggingface_hub
+accelerate
+soundfile
+onnx
+onnx_graphsurgeon

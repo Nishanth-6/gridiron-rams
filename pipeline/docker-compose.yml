@@ -31,7 +31,7 @@ services:
   engines:
     build:
       context: ..
-      dockerfile: pipeline/engines/Dockerfile
+      dockerfile: ${ENGINE_DOCKERFILE:-pipeline/engines/Dockerfile}
     container_name: engines
     restart: unless-stopped
     runtime: nvidia
