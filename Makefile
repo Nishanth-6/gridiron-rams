@@ -20,6 +20,8 @@ export ENGINE_DOCKERFILE
 
 GEMMA_BUILD_CT   := /project/pipeline/engines/build/gemma
 WHISPER_BUILD_CT := /project/pipeline/engines/build/whisper
+GEMMA_BENCH_CT   := /project/pipeline/engines/bench/gemma
+WHISPER_BENCH_CT := /project/pipeline/engines/bench/whisper
 
 # Which Whisper sizes to build. Space-separated names (tiny small medium large-v3),
 # or the literal "all" to build every size. Override with:
@@ -31,13 +33,16 @@ WHISPER_MODELS ?= small
 # engine outputs are both bind-mounted via docker-compose.yml.
 ENGINES_RUN = cd $(PIPELINE_DIR) && $(COMPOSE) run --rm --no-deps engines bash -c
 
-.PHONY: help engines gemma whisper engines-image up down logs
+.PHONY: help engines gemma whisper bench bench-gemma bench-whisper engines-image up down logs
 
 help:
 	@echo "Targets:"
 	@echo "  engines        Build all TensorRT engines (gemma + whisper)"
 	@echo "  gemma          Build the Gemma TensorRT engine"
 	@echo "  whisper        Build the Whisper TensorRT engine(s)"
+	@echo "  bench          Run all benchmarks (gemma + whisper)"
+	@echo "  bench-gemma    Run the Gemma TRT benchmark"
+	@echo "  bench-whisper  Run the Whisper TRT benchmark(s)"
 	@echo "  engines-image  Build the engines container image"
 	@echo "  up             Run the pipeline (docker compose up)"
 	@echo "  down           Stop the pipeline (docker compose down)"
@@ -50,10 +55,11 @@ help:
 	@echo "Whisper sizes are controlled by WHISPER_MODELS (default: small):"
 	@echo "  make whisper WHISPER_MODELS=\"tiny small\""
 	@echo "  make whisper WHISPER_MODELS=all"
+	@echo "  make bench-whisper WHISPER_MODELS=\"tiny small\""
 	@echo ""
-	@echo "Existing engines are skipped. Force rebuild with ARGS=--force, e.g.:"
+	@echo "Existing engines / bench results are skipped. Force with ARGS=--force:"
 	@echo "  make gemma ARGS=--force"
-	@echo "  make whisper ARGS=--force"
+	@echo "  make bench ARGS=--force"
 	@echo ""
 	@echo "Forward extra flags with ARGS=..., e.g.:"
 	@echo "  make up ARGS=-d"
@@ -71,6 +77,18 @@ ifeq ($(WHISPER_MODELS),all)
 	$(ENGINES_RUN) "cd $(WHISPER_BUILD_CT) && ./build.sh $(ARGS)"
 else
 	$(ENGINES_RUN) "cd $(WHISPER_BUILD_CT) && ./build.sh --models $(WHISPER_MODELS) $(ARGS)"
+endif
+
+bench: bench-gemma bench-whisper
+
+bench-gemma: engines-image
+	$(ENGINES_RUN) "cd $(GEMMA_BENCH_CT) && ./run.sh $(ARGS)"
+
+bench-whisper: engines-image
+ifeq ($(WHISPER_MODELS),all)
+	$(ENGINES_RUN) "cd $(WHISPER_BENCH_CT) && ./run.sh $(ARGS)"
+else
+	$(ENGINES_RUN) "cd $(WHISPER_BENCH_CT) && ./run.sh --models $(WHISPER_MODELS) $(ARGS)"
 endif
 
 up:

@@ -14,3 +14,15 @@ accelerate
 soundfile
 onnx
 onnx_graphsurgeon
+
+# bench/ deps used only by `make bench{,-gemma,-whisper}`.
+psutil
+nltk
+fuzzywuzzy
+python-Levenshtein
+RapidFuzz
+evaluate
+datasets
+scikit-learn
+nvidia-ml-py
+jiwer
