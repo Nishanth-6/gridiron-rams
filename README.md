@@ -17,6 +17,10 @@ make engines-image PLATFORM=thor
 make engines PLATFORM=thor
 make up PLATFORM=thor
 ```
+0. Copy the .env example file and fill in your HomeAssistant token (see step 3):
+```bash
+cp pipeline/.env.example pipeline/.env
+```
 
 1. Build the engine serving Docker image:
 ```bash
