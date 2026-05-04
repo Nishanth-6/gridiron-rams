@@ -14,8 +14,8 @@ By default, all `make` targets build for the Jetson (Nano Super / Orin) using
 `nvcr.io/nvidia/pytorch:25.08-py3` and uses `pipeline/engines/req.thor.txt`:
 ```bash
 make engines-image PLATFORM=thor
-make engines      PLATFORM=thor
-make up           PLATFORM=thor
+make engines PLATFORM=thor
+make up PLATFORM=thor
 ```
 
 1. Build the engine serving Docker image:
@@ -28,7 +28,7 @@ The image is ~21.3GB, so this may take some time to build.
 ```bash
 make engines
 ```
-This will build the TensorRT engines for the fine-tunned Gemma model and the Whisper (tiny) model.
+This will build the TensorRT engines for the fine-tunned Gemma model and the Whisper (small) model.
 You can also build the engines separately:
 ```bash
 make gemma-engine

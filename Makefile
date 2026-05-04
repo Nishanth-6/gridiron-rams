@@ -25,7 +25,7 @@ WHISPER_BUILD_CT := /project/pipeline/engines/build/whisper
 # or the literal "all" to build every size. Override with:
 #   make whisper WHISPER_MODELS="tiny small"
 #   make whisper WHISPER_MODELS=all
-WHISPER_MODELS ?= tiny
+WHISPER_MODELS ?= small
 
 # Run a one-shot command in the engines image. Bind-mounts the host
 # pipeline/engines/ tree so edits to build scripts don't require rebuilding
@@ -51,7 +51,7 @@ help:
 	@echo "  make engines-image PLATFORM=thor"
 	@echo "  make up PLATFORM=thor"
 	@echo ""
-	@echo "Whisper sizes are controlled by WHISPER_MODELS (default: tiny):"
+	@echo "Whisper sizes are controlled by WHISPER_MODELS (default: small):"
 	@echo "  make whisper WHISPER_MODELS=\"tiny small\""
 	@echo "  make whisper WHISPER_MODELS=all"
 	@echo ""
