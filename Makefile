@@ -11,8 +11,10 @@ PLATFORM ?= jetson
 
 ifeq ($(PLATFORM),thor)
 ENGINE_DOCKERFILE := pipeline/engines/Dockerfile.thor
+BENCH_N           ?= 1000
 else ifeq ($(PLATFORM),jetson)
 ENGINE_DOCKERFILE := pipeline/engines/Dockerfile
+BENCH_N           ?= 100
 else
 $(error Unknown PLATFORM '$(PLATFORM)' — expected 'jetson' or 'thor')
 endif
@@ -57,6 +59,10 @@ help:
 	@echo "  make whisper WHISPER_MODELS=all"
 	@echo "  make bench-whisper WHISPER_MODELS=\"tiny small\""
 	@echo ""
+	@echo "Benchmark sample count is controlled by BENCH_N"
+	@echo "(default: 100 on jetson, 1000 on thor):"
+	@echo "  make bench BENCH_N=500"
+	@echo ""
 	@echo "Existing engines / bench results are skipped. Force with ARGS=--force:"
 	@echo "  make gemma ARGS=--force"
 	@echo "  make bench ARGS=--force"
@@ -82,13 +88,13 @@ endif
 bench: bench-gemma bench-whisper
 
 bench-gemma: engines-image
-	$(ENGINES_RUN) "cd $(GEMMA_BENCH_CT) && ./run.sh $(ARGS)"
+	$(ENGINES_RUN) "cd $(GEMMA_BENCH_CT) && ./run.sh --n $(BENCH_N) $(ARGS)"
 
 bench-whisper: engines-image
 ifeq ($(WHISPER_MODELS),all)
-	$(ENGINES_RUN) "cd $(WHISPER_BENCH_CT) && ./run.sh $(ARGS)"
+	$(ENGINES_RUN) "cd $(WHISPER_BENCH_CT) && ./run.sh --n $(BENCH_N) $(ARGS)"
 else
-	$(ENGINES_RUN) "cd $(WHISPER_BENCH_CT) && ./run.sh --models $(WHISPER_MODELS) $(ARGS)"
+	$(ENGINES_RUN) "cd $(WHISPER_BENCH_CT) && ./run.sh --models $(WHISPER_MODELS) --n $(BENCH_N) $(ARGS)"
 endif
 
 up:
