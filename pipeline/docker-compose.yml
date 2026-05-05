@@ -1,0 +1,101 @@
+services:
+  ha-seed:
+    image: python:3.12-slim
+    volumes:
+      - ha_config:/config
+      - ./homeassistant/seed-storage:/seed-storage:ro
+      - ./homeassistant/seed.sh:/seed.sh:ro
+    command: sh /seed.sh
+
+  homeassistant:
+    image: ghcr.io/home-assistant/home-assistant:stable
+    container_name: homeassistant
+    restart: unless-stopped
+    privileged: true
+    depends_on:
+      ha-seed:
+        condition: service_completed_successfully
+    volumes:
+      - ha_config:/config
+      - ./homeassistant/configuration.yaml:/config/configuration.yaml:ro
+    ports:
+      - "8123:8123"
+    environment:
+      - TZ=America/Chicago
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8123/"]
+      interval: 15s
+      retries: 20
+      start_period: 60s
+
+  engines:
+    build:
+      context: ..
+      dockerfile: ${ENGINE_DOCKERFILE:-pipeline/engines/Dockerfile}
+    container_name: engines
+    restart: unless-stopped
+    runtime: nvidia
+    env_file:
+      - .env
+    environment:
+      - NVIDIA_VISIBLE_DEVICES=all
+      - NVIDIA_DRIVER_CAPABILITIES=all
+      - HUGGINGFACE_HUB_TOKEN=${HF_TOKEN:-}
+    volumes:
+      - ./engines:/project/pipeline/engines
+      - ../engines:/engines
+    ports:
+      - "8020:8020"
+      - "8030:8030"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8030/health"]
+      interval: 15s
+      retries: 40
+      start_period: 30s
+
+  agent:
+    build:
+      context: ./agent
+      dockerfile: Dockerfile
+    container_name: agent
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    env_file:
+      - .env
+    environment:
+      - HA_URL=http://homeassistant:8123
+    volumes:
+      - ./captures:/app/captures
+    depends_on:
+      homeassistant:
+        condition: service_healthy
+      engines:
+        condition: service_healthy
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 15s
+      retries: 20
+      start_period: 5s
+
+  listener:
+    build:
+      context: ./listener
+      dockerfile: Dockerfile
+    container_name: listener
+    restart: unless-stopped
+    ports:
+      - "8001:8001"
+    environment:
+      - LISTENER_AGENT_URL=http://agent:8000
+      - LISTENER_WHISPER_URL=http://engines:8030
+    depends_on:
+      agent:
+        condition: service_healthy
+      engines:
+        condition: service_healthy
+
+volumes:
+  ha_config:

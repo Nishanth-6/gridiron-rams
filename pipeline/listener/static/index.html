@@ -1,0 +1,281 @@
+<!-- A vibe-coded interface to test the audio listener from a remote machine -->
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Jarvis Voice Control</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background: #0f172a;
+    color: #e2e8f0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 100vh;
+  }
+  .container {
+    width: 100%;
+    max-width: 480px;
+    padding: 2rem;
+    text-align: center;
+  }
+  h1 { font-size: 1.5rem; margin-bottom: 0.5rem; color: #f1f5f9; }
+  .subtitle { font-size: 0.875rem; color: #94a3b8; margin-bottom: 2rem; }
+
+  #startBtn {
+    background: #3b82f6;
+    color: white;
+    border: none;
+    padding: 0.875rem 2rem;
+    border-radius: 0.5rem;
+    font-size: 1rem;
+    cursor: pointer;
+    transition: background 0.2s;
+  }
+  #startBtn:hover { background: #2563eb; }
+  #startBtn:disabled { background: #475569; cursor: not-allowed; }
+  #startBtn.active { background: #ef4444; }
+  #startBtn.active:hover { background: #dc2626; }
+
+  .status {
+    margin-top: 1.5rem;
+    padding: 0.75rem 1rem;
+    border-radius: 0.5rem;
+    font-size: 0.875rem;
+    min-height: 2.5rem;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.5rem;
+  }
+  .status.listening { background: #1e3a5f; color: #7dd3fc; }
+  .status.detected  { background: #3b2f0a; color: #fbbf24; }
+  .status.processing { background: #2d1b4e; color: #c084fc; }
+  .status.idle      { background: #1e293b; color: #94a3b8; }
+  .status.error     { background: #3b1520; color: #fca5a5; }
+
+  .dot {
+    width: 8px; height: 8px;
+    border-radius: 50%;
+    background: currentColor;
+    animation: pulse 1.5s ease-in-out infinite;
+  }
+  @keyframes pulse { 0%, 100% { opacity: 0.4; } 50% { opacity: 1; } }
+
+  .history {
+    margin-top: 2rem;
+    text-align: left;
+    max-height: 400px;
+    overflow-y: auto;
+  }
+  .entry {
+    background: #1e293b;
+    border-radius: 0.5rem;
+    padding: 1rem;
+    margin-bottom: 0.75rem;
+  }
+  .entry .command {
+    font-size: 0.8rem;
+    color: #94a3b8;
+    margin-bottom: 0.375rem;
+  }
+  .entry .response {
+    font-size: 0.9rem;
+    color: #e2e8f0;
+  }
+</style>
+</head>
+<body>
+<div class="container">
+  <h1>Jarvis Voice Control</h1>
+  <p class="subtitle">Say "Hey Jarvis" followed by your command</p>
+
+  <button id="startBtn">Start Listening</button>
+
+  <div id="status" class="status idle">Press Start to begin</div>
+
+  <div id="history" class="history"></div>
+</div>
+
+<script>
+const SAMPLE_RATE = 16000;
+const CHUNK_MS = 80;
+const CHUNK_SAMPLES = Math.floor(SAMPLE_RATE * CHUNK_MS / 1000); // 1280
+
+let ws = null;
+let audioCtx = null;
+let mediaStream = null;
+let workletNode = null;
+let active = false;
+
+const btn = document.getElementById("startBtn");
+const statusEl = document.getElementById("status");
+const historyEl = document.getElementById("history");
+
+function setStatus(cls, text) {
+  statusEl.className = "status " + cls;
+  statusEl.innerHTML = (cls === "listening" || cls === "detected" || cls === "processing")
+    ? `<span class="dot"></span> ${text}`
+    : text;
+}
+
+btn.addEventListener("click", async () => {
+  if (active) {
+    stop();
+    return;
+  }
+  try {
+    await start();
+  } catch (e) {
+    setStatus("error", "Mic error: " + e.message);
+  }
+});
+
+async function start() {
+  // Get mic
+  mediaStream = await navigator.mediaDevices.getUserMedia({
+    audio: { sampleRate: SAMPLE_RATE, channelCount: 1, echoCancellation: true }
+  });
+
+  audioCtx = new AudioContext({ sampleRate: SAMPLE_RATE });
+
+  // If browser gives us a different sample rate, we'll resample in the worklet
+  const actualRate = audioCtx.sampleRate;
+
+  // Register processor worklet inline via blob
+  const processorCode = `
+    class ChunkProcessor extends AudioWorkletProcessor {
+      constructor() {
+        super();
+        this.buffer = new Float32Array(0);
+        this.targetRate = ${SAMPLE_RATE};
+        this.chunkSize = ${CHUNK_SAMPLES};
+      }
+
+      process(inputs) {
+        const input = inputs[0];
+        if (!input || !input[0]) return true;
+
+        let samples = input[0];
+
+        // Simple resample if needed
+        const srcRate = sampleRate; // AudioWorklet global
+        if (srcRate !== this.targetRate) {
+          const ratio = this.targetRate / srcRate;
+          const newLen = Math.round(samples.length * ratio);
+          const resampled = new Float32Array(newLen);
+          for (let i = 0; i < newLen; i++) {
+            const srcIdx = i / ratio;
+            const lo = Math.floor(srcIdx);
+            const hi = Math.min(lo + 1, samples.length - 1);
+            const frac = srcIdx - lo;
+            resampled[i] = samples[lo] * (1 - frac) + samples[hi] * frac;
+          }
+          samples = resampled;
+        }
+
+        // Accumulate into buffer and emit fixed-size chunks
+        const combined = new Float32Array(this.buffer.length + samples.length);
+        combined.set(this.buffer);
+        combined.set(samples, this.buffer.length);
+        this.buffer = combined;
+
+        while (this.buffer.length >= this.chunkSize) {
+          const chunk = this.buffer.slice(0, this.chunkSize);
+          this.port.postMessage(chunk.buffer, [chunk.buffer]);
+          this.buffer = this.buffer.slice(this.chunkSize);
+        }
+
+        return true;
+      }
+    }
+    registerProcessor("chunk-processor", ChunkProcessor);
+  `;
+
+  const blob = new Blob([processorCode], { type: "application/javascript" });
+  const url = URL.createObjectURL(blob);
+  await audioCtx.audioWorklet.addModule(url);
+  URL.revokeObjectURL(url);
+
+  const source = audioCtx.createMediaStreamSource(mediaStream);
+  workletNode = new AudioWorkletNode(audioCtx, "chunk-processor");
+  workletNode.port.onmessage = (e) => {
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(e.data);
+    }
+  };
+  source.connect(workletNode);
+  workletNode.connect(audioCtx.destination); // needed to keep the graph alive
+
+  // Open WebSocket
+  const proto = location.protocol === "https:" ? "wss:" : "ws:";
+  ws = new WebSocket(`${proto}//${location.host}/ws/audio`);
+  ws.binaryType = "arraybuffer";
+
+  ws.onopen = () => setStatus("listening", "Connecting...");
+  ws.onclose = () => {
+    if (active) setStatus("error", "Connection lost");
+  };
+  ws.onmessage = (e) => {
+    const msg = JSON.parse(e.data);
+    switch (msg.event) {
+      case "warming_up":
+        setStatus("listening", "Calibrating ambient noise...");
+        break;
+      case "listening":
+        setStatus("listening", "Listening for &ldquo;Hey Jarvis&rdquo;...");
+        break;
+      case "wake_word_detected":
+        setStatus("detected", "Wake word detected — listening to command...");
+        break;
+      case "processing":
+        setStatus("processing", "Transcribing and sending to agent...");
+        break;
+      case "result":
+        setStatus("listening", "Listening for &ldquo;Hey Jarvis&rdquo;...");
+        addEntry(msg.command, msg.response);
+        break;
+      case "empty_transcription":
+        setStatus("listening", "Listening for &ldquo;Hey Jarvis&rdquo;...");
+        break;
+      case "error":
+        setStatus("error", msg.message || "An error occurred");
+        setTimeout(() => setStatus("listening", "Listening for &ldquo;Hey Jarvis&rdquo;..."), 3000);
+        break;
+    }
+  };
+
+  active = true;
+  btn.textContent = "Stop";
+  btn.classList.add("active");
+}
+
+function stop() {
+  if (ws) { ws.close(); ws = null; }
+  if (workletNode) { workletNode.disconnect(); workletNode = null; }
+  if (audioCtx) { audioCtx.close(); audioCtx = null; }
+  if (mediaStream) { mediaStream.getTracks().forEach(t => t.stop()); mediaStream = null; }
+  active = false;
+  btn.textContent = "Start Listening";
+  btn.classList.remove("active");
+  setStatus("idle", "Press Start to begin");
+}
+
+function addEntry(command, response) {
+  const div = document.createElement("div");
+  div.className = "entry";
+  div.innerHTML = `<div class="command">You: ${escHtml(command)}</div><div class="response">Jarvis: ${escHtml(response)}</div>`;
+  historyEl.prepend(div);
+}
+
+function escHtml(s) {
+  const d = document.createElement("div");
+  d.textContent = s;
+  return d.innerHTML;
+}
+</script>
+</body>
+</html>

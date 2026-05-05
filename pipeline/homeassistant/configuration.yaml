@@ -1,0 +1,85 @@
+homeassistant:
+  name: Gridiron Rams Home
+  unit_system: us_customary
+  time_zone: America/Chicago
+
+default_config:
+
+# Enable the MCP server integration (available in HA 2024.x+)
+# After first boot, go to Settings > Devices & Services > Add Integration > MCP Server
+
+template:
+  - light:
+      - name: Living Room Light
+        unique_id: living_room_light
+        icon: "mdi:sofa"
+        state: "{{ states('input_boolean.living_room_light') }}"
+        turn_on:
+          - action: input_boolean.turn_on
+            target:
+              entity_id: input_boolean.living_room_light
+        turn_off:
+          - action: input_boolean.turn_off
+            target:
+              entity_id: input_boolean.living_room_light
+      - name: Kitchen Light
+        unique_id: kitchen_light
+        icon: "mdi:stove"
+        state: "{{ states('input_boolean.kitchen_light') }}"
+        turn_on:
+          - action: input_boolean.turn_on
+            target:
+              entity_id: input_boolean.kitchen_light
+        turn_off:
+          - action: input_boolean.turn_off
+            target:
+              entity_id: input_boolean.kitchen_light
+      - name: Bedroom Light
+        unique_id: bedroom_light
+        icon: "mdi:bed"
+        state: "{{ states('input_boolean.bedroom_light') }}"
+        turn_on:
+          - action: input_boolean.turn_on
+            target:
+              entity_id: input_boolean.bedroom_light
+        turn_off:
+          - action: input_boolean.turn_off
+            target:
+              entity_id: input_boolean.bedroom_light
+    switch:
+      - name: Garage Door
+        unique_id: garage_door
+        icon: "mdi:garage"
+        state: "{{ states('input_boolean.garage_door') }}"
+        turn_on:
+          - action: input_boolean.turn_on
+            target:
+              entity_id: input_boolean.garage_door
+        turn_off:
+          - action: input_boolean.turn_off
+            target:
+              entity_id: input_boolean.garage_door
+      - name: Front Porch Fan
+        unique_id: front_porch_fan
+        icon: "mdi:fan"
+        state: "{{ states('input_boolean.front_porch_fan') }}"
+        turn_on:
+          - action: input_boolean.turn_on
+            target:
+              entity_id: input_boolean.front_porch_fan
+        turn_off:
+          - action: input_boolean.turn_off
+            target:
+              entity_id: input_boolean.front_porch_fan
+
+input_boolean:
+  living_room_light:
+    name: Living Room Light State
+  kitchen_light:
+    name: Kitchen Light State
+  bedroom_light:
+    name: Bedroom Light State
+  garage_door:
+    name: Garage Door State
+  front_porch_fan:
+    name: Front Porch Fan State
