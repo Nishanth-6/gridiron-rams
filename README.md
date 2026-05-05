@@ -6,7 +6,7 @@ Source code for the Gridiron Rams project, locally hosted Jarvis for HomeAssista
 
 ## Getting started
 Prerequisites:
-- NVIDIA Jetson Nano Super (recommened) or Jetson AGX Thor
+- NVIDIA Jetson Nano Super (recommended) or Jetson AGX Thor
 - Docker, Jetpack, and NVIDIA Container Toolkit installed on the Jetson device
 
 ## Running the project
@@ -40,7 +40,7 @@ You can also build the engines separately:
 make gemma-engine
 make whisper-engine
 ```
-You can specify what size of Whisper model to build by setting the `WHISPER_MODEL` environment variable:
+You can specify what size of Whisper model to build by setting the `WHISPER_MODELS` environment variable:
 ```bash
 make whisper WHISPER_MODELS="tiny small"
 make whisper WHISPER_MODELS=all # This will take a very long time to build all the engines
@@ -83,21 +83,30 @@ The Docker compose stack spins up several REST based services, available on the 
 The HomeAssistant dashboard can be accessed at `http://<JETSON_IP_ADDRESS>:8123` and the Listener web UI can be accessed at `http://<JETSON_IP_ADDRESS>:8001`.
 
 ### REST Schemas
-#### Engines (8020 and 8030)
+#### Gemma Engine (8020)
 
 | Method | Endpoint | Description |
 |--------|----------|-------------|
 | GET | `/v1/models` | List available models |
-| POST | `/v1/chat/completions` | Generate a chat completion from a list of messages |
-| POST | `/v1/completions` | Generate a text completion from a prompt |
+| GET | `/health` | Health check endpoint |
+| POST | `/v1/chat/completions` | Generate a chat completion from a list of messages|
+| POST | `/v1/completions` | Generate a text completion from a prompt|
 
-### Agent (8000)
+#### Whisper Engine (8030)
+
+| Method | Endpoint | Description |
+|--------|----------|-------------|
+| GET | `/v1/models` | List available models |
+| GET | `/health` | Health check endpoint |
+| POST | `/v1/audio/transcriptions` | Generate a text from an audio prompt|
+
+#### Agent (8000)
 | Method | Endpoint | Description |
 |--------|----------|-------------|
 | POST | `/chat` | Send a message to the Home Assistant AI agent and receive a response |
 | GET | `/health` | Health check endpoint |
 
-### Listener (8001)
+#### Listener (8001)
 | Method | Endpoint | Description |
 |--------|----------|-------------|
 | GET | `/` | Voice Listener web UI |
