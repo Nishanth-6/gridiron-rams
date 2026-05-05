@@ -66,3 +66,49 @@ or,
 ```bash
 cd pipeline && docker compose up -d
 ```
+
+## Accessing the application
+The Docker compose stack spins up several REST based services, available on the following ports:
+
+| Service | Port | Description |
+|---------|------|-------------|
+| Home Assistant | 8123 | Home automation web UI and REST API |
+| Engines (Gemma) | 8020 | Gemma (LLM) Engine service endpoint |
+| Engines (Whisper) | 8030 | Whisper speech-to-text service |
+| Agent | 8000 | Agent REST API |
+| Listener | 8001 | Listener service endpoint |
+
+The HomeAssistant dashboard can be accessed at `http://<JETSON_IP_ADDRESS>:8123` and the Listener web UI can be accessed at `http://<JETSON_IP_ADDRESS>:8001`.
+
+### REST Schemas
+#### Engines (8020 and 8030)
+
+| Method | Endpoint | Description |
+|--------|----------|-------------|
+| GET | `/v1/models` | List available models |
+| POST | `/v1/chat/completions` | Generate a chat completion from a list of messages |
+| POST | `/v1/completions` | Generate a text completion from a prompt |
+
+### Agent (8000)
+| Method | Endpoint | Description |
+|--------|----------|-------------|
+| POST | `/chat` | Send a message to the Home Assistant AI agent and receive a response |
+| GET | `/health` | Health check endpoint |
+
+### Listener (8001)
+| Method | Endpoint | Description |
+|--------|----------|-------------|
+| GET | `/` | Voice Listener web UI |
+| GET | `/health` | Health check endpoint |
+| WS | `/ws/audio` | Stream audio chunks for wake-word detection, transcription, and agent response |
+
+## Running the benchmark
+Simply run the following command to run the Gemma + Whisper benchmark scripts:
+```sh
+make bench
+```
+(On Thor):
+```sh
+make bench PLATFORM=thor
+```
+
