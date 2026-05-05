@@ -2,6 +2,8 @@
 
 Source code for the Gridiron Rams project, locally hosted Jarvis for HomeAssistant smart home control.
 
+![Architecture Diagram](architecture.png)
+
 ## Getting started
 Prerequisites:
 - NVIDIA Jetson Nano Super (recommened) or Jetson AGX Thor
