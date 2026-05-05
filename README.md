@@ -123,3 +123,5 @@ make bench
 make bench PLATFORM=thor
 ```
 
+## Team
+Chris Grams, Niccolo Brembilla, Nishanth Nagendran, Nicholas Barnett
